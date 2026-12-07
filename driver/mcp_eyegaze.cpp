@@ -61,7 +61,7 @@ class Provider : public IServerTrackedDeviceProvider {
 
   void update(const VREyeTrackingData_t &d) {
     EVRInputError e = VRDriverInput()->UpdateEyeTrackingComponent(h, &d, 0);
-    if (e != last_err) drv_log("mcp_eyegaze: update err %d", e);
+    if (e != last_err) drv_log("update err %d", e);
     last_err = e;
   }
 
@@ -73,13 +73,13 @@ public:
     VRSettings()->GetString("steamvr", "forcedDriver", forced, sizeof forced, &se);
     // Only next to ALVR: anywhere else (a vrlink session, a leftover registration) bind nothing.
     if (strcmp(forced, "alvr_server") != 0) {
-      drv_log("mcp_eyegaze: inert, forcedDriver is '%s'", forced);
+      drv_log("inert, forcedDriver is '%s'", forced);
       return VRInitError_None;
     }
     // <dir>/bin/linux64/driver_mcp_eyegaze.so -> <dir>/gaze.sock
     Dl_info info;
     if (!dladdr((void *)&HmdDriverFactory, &info) || !info.dli_fname) {
-      drv_log("mcp_eyegaze: inert, dladdr found no path");
+      drv_log("inert, dladdr found no path");
       return VRInitError_None;
     }
     char path[4096];
@@ -87,31 +87,31 @@ public:
     for (int i = 0; i < 3; i++) {
       char *slash = strrchr(path, '/');
       if (!slash) {
-        drv_log("mcp_eyegaze: inert, unexpected driver path '%s'", info.dli_fname);
+        drv_log("inert, unexpected driver path '%s'", info.dli_fname);
         return VRInitError_None;
       }
       *slash = 0;
     }
     size_t dir_len = strlen(path);
     if (dir_len + strlen("/gaze.sock") >= sizeof addr.sun_path) {
-      drv_log("mcp_eyegaze: inert, socket path under '%s' is longer than %zu bytes", path, sizeof addr.sun_path - 1);
+      drv_log("inert, socket path under '%s' is longer than %zu bytes", path, sizeof addr.sun_path - 1);
       return VRInitError_None;
     }
     addr.sun_family = AF_UNIX;
     snprintf(addr.sun_path, sizeof addr.sun_path, "%s/gaze.sock", path);
     fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) {
-      drv_log("mcp_eyegaze: inert, socket failed: errno %d", errno);
+      drv_log("inert, socket failed: errno %d", errno);
       return VRInitError_None;
     }
     unlink(addr.sun_path); // a stale file from a crashed session
     if (bind(fd, (sockaddr *)&addr, sizeof addr) != 0) {
-      drv_log("mcp_eyegaze: inert, bind %s failed: errno %d", addr.sun_path, errno);
+      drv_log("inert, bind %s failed: errno %d", addr.sun_path, errno);
       close(fd);
       fd = -1;
       return VRInitError_None;
     }
-    drv_log("mcp_eyegaze: listening on %s", addr.sun_path);
+    drv_log("listening on %s", addr.sun_path);
     return VRInitError_None;
   }
 
@@ -147,7 +147,7 @@ public:
         if (c == k_ulInvalidPropertyContainer) return; // no HMD yet; a later datagram retries
         ETrackedPropertyError pe = VRProperties()->SetBoolProperty(c, Prop_SupportsXrEyeGazeInteraction_Bool, true);
         EVRInputError ce = VRDriverInput()->CreateEyeTrackingComponent(c, "/eyetracking", &h);
-        drv_log("mcp_eyegaze: attached, prop err %d, create err %d", pe, ce);
+        drv_log("attached, prop err %d, create err %d", pe, ce);
         if (ce != VRInputError_None) {
           close_socket(); // another driver owns /eyetracking, so stay silent for good
           return;
