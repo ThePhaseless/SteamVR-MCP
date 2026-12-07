@@ -750,8 +750,21 @@ fn live_eye_gaze_reaches_openxr() {
     let probe = Probe::start();
     let (line, ready) = probe.wait(Duration::from_secs(5), |l| l["gaze"]["supported"] == true && l["gaze"]["active"] == true);
     assert!(ready, "probe gaze not supported and active: {line}");
-    // unequal angles of mixed sign, so a swapped axis or a flipped sign fails
-    for (yaw, pitch) in [(20.0f32, -10.0f32), (-30.0, 15.0)] {
+    // later tests in this process expect the default head pose, also after a failed assertion
+    struct Reset(Arc<Stack>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            let default = PoseArgs { position: [0.0, 1.6, 0.0], ..Default::default() };
+            self.0.apply(RigAction::SetHeadPose(default)).ok();
+        }
+    }
+    let _reset = Reset(Arc::clone(&s));
+    // the gaze is head-relative: a turned head must leave the VIEW-space direction unchanged.
+    // Unequal angles of mixed sign, so a swapped axis or a flipped sign fails
+    let heads = [(0.0f32, 0.0f32), (90.0, 20.0)];
+    for ((head_yaw, head_pitch), (yaw, pitch)) in heads.into_iter().flat_map(|h| [(h, (20.0f32, -10.0f32)), (h, (-30.0, 15.0))]) {
+        let head = PoseArgs { position: [0.0, 1.6, 0.0], yaw: Some(head_yaw), pitch: Some(head_pitch), ..Default::default() };
+        s.apply(RigAction::SetHeadPose(head)).unwrap();
         s.apply(RigAction::SetEyeGaze(EyeGazeArgs { yaw, pitch, tracked: None })).unwrap();
         let want = Quat::from_euler(EulerRot::YXZ, yaw.to_radians(), pitch.to_radians(), 0.0) * Vec3::NEG_Z;
         let angle = |l: &Value| {
@@ -761,8 +774,8 @@ fn live_eye_gaze_reaches_openxr() {
         let (line, ok) = probe.wait(Duration::from_secs(2), |l| {
             l["gaze"]["valid"] == true && l["gaze"]["tracked"] == true && angle(l).is_some_and(|a| a < 2.0)
         });
-        println!("yaw {yaw} pitch {pitch}: want {want}, off by {:?} deg, probe {}", angle(&line), line["gaze"]);
-        assert!(ok, "yaw {yaw} pitch {pitch}: want {want} within 2 deg, probe {}", line["gaze"]);
+        println!("head {head_yaw}/{head_pitch}, gaze {yaw}/{pitch}: want {want}, off by {:?} deg, probe {}", angle(&line), line["gaze"]);
+        assert!(ok, "head {head_yaw}/{head_pitch}, gaze {yaw}/{pitch}: want {want} within 2 deg, probe {}", line["gaze"]);
     }
     s.apply(RigAction::SetEyeGaze(EyeGazeArgs { yaw: 0.0, pitch: 0.0, tracked: Some(false) })).unwrap();
     let (line, lost) = probe.wait(Duration::from_secs(2), |l| l["gaze"]["valid"] == false);
