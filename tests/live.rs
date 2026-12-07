@@ -1,6 +1,6 @@
 mod common;
 
-use alvr_common::glam::{Quat, Vec3};
+use alvr_common::glam::{EulerRot, Quat, Vec3};
 use common::Snap;
 use alvr_common::parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -24,7 +24,7 @@ use steamvr_mcp::{
     openvr::TrackedState,
     hand::Gesture,
     rig::{
-        AnimateArgs, AxisArgs, Button, ButtonArgs, FingerCurlArgs, GripArgs, Hand, HandGestureArgs, HandMode, HandModeArgs,
+        AnimateArgs, AxisArgs, Button, ButtonArgs, EyeGazeArgs, FingerCurlArgs, GripArgs, Hand, HandGestureArgs, HandMode, HandModeArgs,
         PoseArgs, RigAction, SequenceStep, TouchArgs, TrackpadArgs, TriggerArgs,
     },
     setup::{prepare, restore, session_values},
@@ -97,8 +97,8 @@ fn live_prepare_restore_round_trip() {
     match &prepared {
         Ok(_) => {
             let drivers = Snap::take(&paths).openvrpaths["external_drivers"].clone();
-            if drivers != serde_json::json!([paths.driver_dir().unwrap()]) {
-                problems.push(format!("external_drivers is {drivers}, expected only the configured driver dir"));
+            if drivers != serde_json::json!([paths.driver_dir().unwrap(), paths.eye_gaze_dir()]) {
+                problems.push(format!("external_drivers is {drivers}, expected the configured driver dir, then the eye gaze driver dir"));
             }
             if !paths.vrcompositor().unwrap().is_file() {
                 problems.push("vrcompositor is not a regular file".into());
@@ -726,6 +726,47 @@ fn live_index_inputs_reach_openxr() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// set_eye_gaze reaches an OpenXR app through the MCP's eye gaze driver: SteamVR advertises
+/// XR_EXT_eye_gaze_interaction, and the probe's VIEW-space gaze points where the rig says, then
+/// turns invalid when the gaze is lost. Needs a SteamVR that vr_start started (not an adopted one
+/// without the driver). Builds and runs examples/xr_probe.
+#[test]
+#[ignore]
+fn live_eye_gaze_reaches_openxr() {
+    let Some(s) = ensure_streaming() else { return };
+    if !steamvr::vrserver_has_eye_gaze() {
+        return skip("SteamVR runs without the MCP's eye gaze driver (adopted); close SteamVR first");
+    }
+    // the driver attaches on its first datagram, which can land after ensure_streaming returns
+    let mut devices = vec![];
+    let attached = steamvr::wait_for(Duration::from_secs(3), || {
+        devices = s.tracked_state(false).unwrap().devices;
+        devices.iter().any(|d| d.class == "hmd" && d.supports_eye_gaze == Some(true))
+    });
+    assert!(attached, "hmd never advertised eye gaze: {devices:#?}");
+
+    let probe = Probe::start();
+    let (line, ready) = probe.wait(Duration::from_secs(5), |l| l["gaze"]["supported"] == true && l["gaze"]["active"] == true);
+    assert!(ready, "probe gaze not supported and active: {line}");
+    // unequal angles of mixed sign, so a swapped axis or a flipped sign fails
+    for (yaw, pitch) in [(20.0f32, -10.0f32), (-30.0, 15.0)] {
+        s.apply(RigAction::SetEyeGaze(EyeGazeArgs { yaw, pitch, tracked: None })).unwrap();
+        let want = Quat::from_euler(EulerRot::YXZ, yaw.to_radians(), pitch.to_radians(), 0.0) * Vec3::NEG_Z;
+        let angle = |l: &Value| {
+            let d: Vec<f32> = l["gaze"]["dir"].as_array()?.iter().map(|v| v.as_f64().map(|v| v as f32)).collect::<Option<_>>()?;
+            Some(Vec3::from_slice(d.get(..3)?).angle_between(want).to_degrees())
+        };
+        let (line, ok) = probe.wait(Duration::from_secs(2), |l| {
+            l["gaze"]["valid"] == true && l["gaze"]["tracked"] == true && angle(l).is_some_and(|a| a < 2.0)
+        });
+        println!("yaw {yaw} pitch {pitch}: want {want}, off by {:?} deg, probe {}", angle(&line), line["gaze"]);
+        assert!(ok, "yaw {yaw} pitch {pitch}: want {want} within 2 deg, probe {}", line["gaze"]);
+    }
+    s.apply(RigAction::SetEyeGaze(EyeGazeArgs { yaw: 0.0, pitch: 0.0, tracked: Some(false) })).unwrap();
+    let (line, lost) = probe.wait(Duration::from_secs(2), |l| l["gaze"]["valid"] == false);
+    assert!(lost, "gaze still valid after tracked false: {}", line["gaze"]);
 }
 
 /// Haptics on the probe: the probe's pulse on an A press is recorded

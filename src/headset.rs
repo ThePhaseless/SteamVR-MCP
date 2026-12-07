@@ -7,11 +7,13 @@ use alvr_common::{
     parking_lot::Mutex,
     warn,
 };
-use crate::{alvr_api::Api, clock, rig::Rig};
+use crate::{alvr_api::Api, clock, eye_gaze, rig::Rig};
 use openh264::{decoder::Decoder, formats::YUVSource};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
+    os::unix::net::UnixDatagram,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -314,26 +316,33 @@ fn view_params() -> [ViewParams; 2] {
     ]
 }
 
-fn tracking_thread(context: Arc<ClientCoreContext>, rig: Arc<Mutex<Rig>>, streaming: Arc<RelaxedAtomic>, fps: f32) {
+fn tracking_thread(context: Arc<ClientCoreContext>, rig: Arc<Mutex<Rig>>, streaming: Arc<RelaxedAtomic>, fps: f32, eye_gaze_socket: PathBuf) {
     let origin = Instant::now();
     let mut deadline = Instant::now();
     // shortcut: resends held inputs once, 1 s in, when the controller poses have surely reached
     // SteamVR (it drops buttons before, Controller.cpp:145-147); resend on pose validity if 1 s proves short
     let mut resend_at = Some(origin + Duration::from_secs(1));
     rig.lock().recenter(); // a new stream gets the current play area
+    // nonblocking: a full queue in a hung vrserver must never stall tracking
+    let gaze_sock = UnixDatagram::unbound().and_then(|s| s.set_nonblocking(true).map(|()| s)).ok();
     while streaming.value() {
-        let (data, buttons, area) = {
+        let (data, buttons, area, gaze) = {
             let mut rig = rig.lock();
             let mut buttons = rig.take_buttons();
             if resend_at.is_some_and(|t| Instant::now() >= t) {
                 (resend_at, buttons) = (None, rig.all_buttons());
             }
-            (rig.tracking(Instant::now(), origin.elapsed()), buttons, rig.take_playspace())
+            (rig.tracking(Instant::now(), origin.elapsed()), buttons, rig.take_playspace(), rig.eye_gaze())
         };
         if area.is_some() {
             context.send_playspace(area);
         }
         context.send_tracking(data);
+        // with no driver (an adopted SteamVR) or a full queue this tick is dropped and the next one
+        // resends; an unconnected send_to needs no reconnect after a SteamVR restart
+        if let Some(s) = &gaze_sock {
+            s.send_to(&eye_gaze::packet(gaze.tracked, gaze.direction()), &eye_gaze_socket).ok();
+        }
         if !buttons.is_empty() {
             context.send_buttons(buttons);
         }
@@ -343,7 +352,13 @@ fn tracking_thread(context: Arc<ClientCoreContext>, rig: Arc<Mutex<Rig>>, stream
 }
 
 /// Port of the mock's `client_thread` loop: events, then one emulated frame per frame period.
-fn event_thread(context: Arc<ClientCoreContext>, shared: Arc<Mutex<Shared>>, rig: Arc<Mutex<Rig>>, stop: Arc<RelaxedAtomic>) {
+fn event_thread(
+    context: Arc<ClientCoreContext>,
+    shared: Arc<Mutex<Shared>>,
+    rig: Arc<Mutex<Rig>>,
+    stop: Arc<RelaxedAtomic>,
+    eye_gaze_socket: PathBuf,
+) {
     let streaming = Arc::new(RelaxedAtomic::new(false));
     let mut tracking = None;
     let mut reported_frame = Duration::ZERO;
@@ -363,8 +378,8 @@ fn event_thread(context: Arc<ClientCoreContext>, shared: Arc<Mutex<Shared>>, rig
                     context.send_proximity_state(on_head);
                     context.send_view_params(view_params());
                     streaming.set(true);
-                    let (context, rig, streaming) = (Arc::clone(&context), Arc::clone(&rig), Arc::clone(&streaming));
-                    tracking = Some(thread::spawn(move || tracking_thread(context, rig, streaming, fps)));
+                    let (context, rig, streaming, socket) = (Arc::clone(&context), Arc::clone(&rig), Arc::clone(&streaming), eye_gaze_socket.clone());
+                    tracking = Some(thread::spawn(move || tracking_thread(context, rig, streaming, fps, socket)));
                 }
                 ClientCoreEvent::StreamingStopped => {
                     streaming.set(false);
@@ -405,8 +420,9 @@ fn event_thread(context: Arc<ClientCoreContext>, shared: Arc<Mutex<Shared>>, rig
 }
 
 impl Headset {
-    /// Starts the client; its tracking thread sends what `rig` holds.
-    pub fn start(rig: Arc<Mutex<Rig>>) -> Headset {
+    /// Starts the client; its tracking thread sends what `rig` holds, and the eye gaze to the
+    /// MCP's driver at `eye_gaze_socket`.
+    pub fn start(rig: Arc<Mutex<Rig>>, eye_gaze_socket: PathBuf) -> Headset {
         let context = Arc::new(ClientCoreContext::new(capabilities(), vec![]));
         let shared = Arc::new(Mutex::new(Shared::default()));
         let stop = Arc::new(RelaxedAtomic::new(false));
@@ -415,7 +431,7 @@ impl Headset {
         context.resume();
         let thread = thread::spawn({
             let (context, shared, stop) = (Arc::clone(&context), Arc::clone(&shared), Arc::clone(&stop));
-            move || event_thread(context, shared, rig, stop)
+            move || event_thread(context, shared, rig, stop, eye_gaze_socket)
         });
         Headset { context, shared, stop, thread: Some(thread) }
     }

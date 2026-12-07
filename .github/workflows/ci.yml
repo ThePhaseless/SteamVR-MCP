@@ -15,8 +15,8 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # alsa-sys and pipewire-sys link through pkg-config, bindgen needs libclang, openh264-sys2 assembles with nasm
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libpipewire-0.3-dev libspa-0.2-dev libclang-dev nasm
+      # alsa-sys and pipewire-sys link through pkg-config, bindgen needs libclang, openh264-sys2 assembles with nasm, build.rs compiles driver/mcp_eyegaze.cpp with g++
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libpipewire-0.3-dev libspa-0.2-dev libclang-dev nasm g++
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy

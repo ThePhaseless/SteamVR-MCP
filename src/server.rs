@@ -3,7 +3,7 @@ use crate::{
     headset::{Eye, Source},
     lease::Owner,
     rig::{
-        AnimateArgs, AnimateControllerArgs, AxisArgs, ButtonArgs, ControllerPoseArgs, ControllerStateArgs, FingerCurlArgs, GripArgs,
+        AnimateArgs, AnimateControllerArgs, AxisArgs, ButtonArgs, ControllerPoseArgs, ControllerStateArgs, EyeGazeArgs, FingerCurlArgs, GripArgs,
         HandGestureArgs, HandModeArgs, HandSkeletonArgs, MoveArgs, MoveControllerArgs, PoseArgs, RigAction, SequenceStep, TouchArgs, TrackpadArgs,
         TriggerArgs,
     },
@@ -193,7 +193,7 @@ impl VrServer {
         self.run(|s| json(serde_json::json!({ "released": s.release()? }))).await.map_err(message)
     }
 
-    #[tool(description = "Start Steam if needed, SteamVR with ALVR and the virtual headset, and return once it streams, or with the reason it stopped. Can take minutes (up to timeouts.streaming_s, default 240 s). The result's dashboard_visible says whether SteamVR's dashboard is open at that moment (null when unknown); SteamVR opens it about 10 s after no scene app runs, so call close_dashboard once your game reaches its scene. A vr_start that gets past its preflight checks resets the rig to its defaults (head and controller poses, buttons, hand state, playspace, proximity, animations), so set poses after it. It resets also when the start then fails, for example when it cannot adopt a running SteamVR, and during a stream gap, where it builds a new session. A start refused by a preflight check (no ALVR streamer found, or a running Steam without steam.env) keeps the rig, and so does a vr_start while the headset streams, as SteamVR restarts and reconnects do. Fails at once if SteamVR's safe mode blocks ALVR's driver.")]
+    #[tool(description = "Start Steam if needed, SteamVR with ALVR and the virtual headset, and return once it streams, or with the reason it stopped. Can take minutes (up to timeouts.streaming_s, default 240 s). The result's dashboard_visible says whether SteamVR's dashboard is open at that moment (null when unknown); SteamVR opens it about 10 s after no scene app runs, so call close_dashboard once your game reaches its scene. A vr_start that gets past its preflight checks resets the rig to its defaults (head and controller poses, buttons, hand state, playspace, proximity, eye gaze, animations), so set poses after it. It resets also when the start then fails, for example when it cannot adopt a running SteamVR, and during a stream gap, where it builds a new session. A start refused by a preflight check (no ALVR streamer found, or a running Steam without steam.env) keeps the rig, and so does a vr_start while the headset streams, as SteamVR restarts and reconnects do. Fails at once if SteamVR's safe mode blocks ALVR's driver.")]
     async fn vr_start(&self) -> Result<CallToolResult, String> {
         self.run(|s| json(s.start()?)).await.map_err(message)
     }
@@ -217,11 +217,11 @@ impl VrServer {
         .map_err(message)
     }
 
-    #[tool(description = "What SteamVR itself tracks: each device's class, role, serial, model, connection, pose (SteamVR standing space: meters, +Y up, -Z forward; quat x, y, z, w) and velocities; per hand the skeleton action's state, finger curls and splay as SteamVR animates them and as the driver reports them, and optionally the bones; plus the scene app's pid and state.")]
+    #[tool(description = "What SteamVR itself tracks: each device's class, role, serial, model, connection, pose (SteamVR standing space: meters, +Y up, -Z forward; quat x, y, z, w) and velocities; per hand the skeleton action's state, finger curls and splay as SteamVR animates them and as the driver reports them, and optionally the bones; plus the scene app's pid and state. The hmd's supports_eye_gaze says whether SteamVR advertises XR_EXT_eye_gaze_interaction; eye_gaze is the gaze this MCP's headset sends (yaw, pitch, tracked), null while it does not stream.")]
     async fn get_tracked_state(&self, Parameters(args): Parameters<TrackedStateArgs>) -> Result<CallToolResult, String> {
         self.run(move |s| {
             let state = s.tracked_state(args.include_bones)?;
-            json(serde_json::json!({ "devices": state.devices, "skeletons": state.skeletons, "scene_app": s.scene_app() }))
+            json(serde_json::json!({ "devices": state.devices, "skeletons": state.skeletons, "scene_app": s.scene_app(), "eye_gaze": s.eye_gaze() }))
         })
         .await
         .map_err(message)
@@ -251,6 +251,11 @@ impl VrServer {
     #[tool(description = "Move the head smoothly from its current pose through the waypoints, evenly spaced over duration_s, sending velocities as a real headset does. Returns when done.")]
     async fn animate_head(&self, Parameters(args): Parameters<AnimateArgs>) -> Result<CallToolResult, String> {
         self.rig(RigAction::AnimateHead(args)).await
+    }
+
+    #[tool(description = "Set where the eyes look, relative to the head: yaw and pitch in degrees with set_head_pose's signs (positive yaw looks left, positive pitch looks up; each within -90 and 90, default 0), and tracked (default true; false reports the gaze as lost). OpenXR apps read it through XR_EXT_eye_gaze_interaction (/user/eyes_ext/input/gaze_ext/pose). From each stream start SteamVR advertises eye gaze support, with the gaze invalid until this is called; a vr_start that begins a session resets it to invalid, and about 1 s after the stream stops the gaze goes inactive. Needs a SteamVR that vr_start started: an adopted SteamVR without the MCP's eye gaze driver ignores it (vr_start notes this), and get_tracked_state's hmd supports_eye_gaze shows whether SteamVR has it.")]
+    async fn set_eye_gaze(&self, Parameters(args): Parameters<EyeGazeArgs>) -> Result<CallToolResult, String> {
+        self.rig(RigAction::SetEyeGaze(args)).await
     }
 
     #[tool(description = "Set a Valve Index controller's raw pose, in the playspace or relative to the head's pose now (relative_to \"head\"). ALVR moves it by its controller offset (11 cm along the controller's own -Z by default) and games aim and grip from poses SteamVR derives from it, so a level pose can aim tilted. Same pose fields as set_head_pose.")]
@@ -356,7 +361,7 @@ impl VrServer {
         .map_err(message)
     }
 
-    #[tool(description = "Run timed steps: each has at_s (seconds from the start, 0 to 600), action (a rig tool's name such as set_head_pose, animate_controller, set_trigger, press_button, set_finger_curl or set_hand_gesture) and args (that tool's arguments). Animations start and do not block later steps. Every step is checked first, including against the rig's state (a trigger of 7, an untracked controller, inputs to a bare hand): a refused one fails the call, naming the step, before any runs and with no state changed. Returns once the last step and the latest animation are done: started_t_s and started_at (the session clock when it began), per step at_s, action, applied_s, ok and error, plus total_s. Can take minutes: it lasts as long as its steps.")]
+    #[tool(description = "Run timed steps: each has at_s (seconds from the start, 0 to 600), action (a rig tool's name such as set_head_pose, animate_controller, set_trigger, press_button, set_finger_curl, set_hand_gesture or set_eye_gaze) and args (that tool's arguments). Animations start and do not block later steps. Every step is checked first, including against the rig's state (a trigger of 7, an untracked controller, inputs to a bare hand): a refused one fails the call, naming the step, before any runs and with no state changed. Returns once the last step and the latest animation are done: started_t_s and started_at (the session clock when it began), per step at_s, action, applied_s, ok and error, plus total_s. Can take minutes: it lasts as long as its steps.")]
     async fn run_sequence(&self, Parameters(args): Parameters<SequenceArgs>) -> Result<CallToolResult, String> {
         json(self.stack.run_sequence(args.steps).await.map_err(message)?).map_err(message)
     }
@@ -541,7 +546,7 @@ mod tests {
         let mut names: Vec<String> = VrServer::tool_router().list_all().into_iter().map(|t| t.name.to_string()).collect();
         names.sort();
         let mut want: Vec<String> = "vr_status vr_start vr_stop vr_restore set_alvr_settings set_hand_tracking_flavour get_logs \
-            set_head_pose move_head animate_head set_controller_pose move_controller animate_controller set_controller_state \
+            set_head_pose move_head animate_head set_eye_gaze set_controller_pose move_controller animate_controller set_controller_state \
             press_button release_button touch_button set_trigger set_grip set_thumbstick set_trackpad \
             set_finger_curl set_hand_mode set_hand_skeleton set_hand_gesture \
             set_playspace recenter run_sequence screenshot get_haptics get_tracked_state launch_app close_dashboard stop_app vr_acquire vr_release \
@@ -550,7 +555,7 @@ mod tests {
             .map(String::from)
             .collect();
         want.sort();
-        assert_eq!((names.len(), names), (42, want));
+        assert_eq!((names.len(), names), (43, want));
     }
 
     #[tokio::test]

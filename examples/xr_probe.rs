@@ -6,8 +6,11 @@
 //! the pose printout, one JSON line per 100 ms on stdout, a haptic pulse on each A press, exit on
 //! SIGTERM/SIGINT or after `--seconds N`, no ctrlc or Android code.
 //!
-//! Each stdout line: `{"state": "FOCUSED", "left": {...}, "right": {...}}`, keys named after the
-//! input paths with `/` as `_` (`a_click`, `trigger_value`, `thumbstick` as `[x, y]`, ...).
+//! Each stdout line: `{"state": "FOCUSED", "left": {...}, "right": {...}, "gaze": {...}}`, hand keys
+//! named after the input paths with `/` as `_` (`a_click`, `trigger_value`, `thumbstick` as
+//! `[x, y]`, ...). `gaze` is the XR_EXT_eye_gaze_interaction pose in VIEW space (`supported`,
+//! `active`, `valid`, `tracked`, `position`, `orientation` as `[x, y, z, w]`, `dir` as its -Z
+//! axis), or null when the runtime does not list the extension.
 //! Everything else goes to stderr. The Vulkan device is the one the runtime asks for
 //! (xrGetVulkanGraphicsDevice2KHR), so on a hybrid laptop it renders on SteamVR's GPU.
 
@@ -79,6 +82,8 @@ pub fn main() {
     // Initialize OpenXR with the extensions we've found!
     let mut enabled_extensions = xr::ExtensionSet::default();
     enabled_extensions.khr_vulkan_enable2 = true;
+    // XR_EXT_eye_gaze_interaction when the runtime lists it; the gaze key is null otherwise
+    enabled_extensions.ext_eye_gaze_interaction = available_extensions.ext_eye_gaze_interaction;
     let xr_instance = entry
         .create_instance(
             &xr::ApplicationInfo {
@@ -103,6 +108,20 @@ pub fn main() {
     let system = xr_instance
         .system(xr::FormFactor::HEAD_MOUNTED_DISPLAY)
         .unwrap();
+    let eye_ext = enabled_extensions.ext_eye_gaze_interaction;
+    let supports_eye_gaze = eye_ext && unsafe {
+        let mut eye = xr::sys::SystemEyeGazeInteractionPropertiesEXT {
+            ty: xr::sys::SystemEyeGazeInteractionPropertiesEXT::TYPE,
+            next: std::ptr::null_mut(),
+            supports_eye_gaze_interaction: false.into(),
+        };
+        let mut props: xr::sys::SystemProperties = std::mem::zeroed();
+        props.ty = xr::sys::SystemProperties::TYPE;
+        props.next = &mut eye as *mut _ as _;
+        (xr_instance.fp().get_system_properties)(xr_instance.as_raw(), system, &mut props);
+        eye.supports_eye_gaze_interaction.into()
+    };
+    eprintln!("XR_EXT_eye_gaze_interaction: listed {eye_ext}, supportsEyeGazeInteraction {supports_eye_gaze}");
 
     // Check what blend mode is valid for this device (opaque vs transparent displays). We'll just
     // take the first one available!
@@ -395,6 +414,18 @@ pub fn main() {
                 &bindings,
             )
             .unwrap();
+        let gaze = eye_ext.then(|| {
+            let action = action_set
+                .create_action::<xr::Posef>("eye_gaze", "Eye gaze", &[])
+                .unwrap();
+            xr_instance
+                .suggest_interaction_profile_bindings(
+                    path("/interaction_profiles/ext/eye_gaze_interaction"),
+                    &[xr::Binding::new(&action, path("/user/eyes_ext/input/gaze_ext/pose"))],
+                )
+                .unwrap();
+            action
+        });
 
         // Attach the action set to the session
         session.attach_action_sets(&[&action_set]).unwrap();
@@ -405,6 +436,12 @@ pub fn main() {
         let stage = session
             .create_reference_space(xr::ReferenceSpaceType::STAGE, xr::Posef::IDENTITY)
             .unwrap();
+        let view = session
+            .create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)
+            .unwrap();
+        let gaze_space = gaze
+            .as_ref()
+            .map(|a| a.create_space(&session, xr::Path::NULL, xr::Posef::IDENTITY).unwrap());
 
         let cmd_pool = vk_device
             .create_command_pool(
@@ -690,10 +727,35 @@ pub fn main() {
             }
             if last_print.elapsed() >= Duration::from_millis(100) {
                 last_print = Instant::now();
+                let time = xr_frame_state.predicted_display_time;
+                // gaze pose in VIEW (head) space; dir is its -Z axis
+                let gaze_json = match (&gaze, &gaze_space) {
+                    (Some(a), Some(space)) => {
+                        let loc = space.locate(&view, time).unwrap();
+                        let f = loc.location_flags;
+                        let q = loc.pose.orientation;
+                        let dir = [
+                            -2.0 * (q.x * q.z + q.w * q.y),
+                            -2.0 * (q.y * q.z - q.w * q.x),
+                            -(1.0 - 2.0 * (q.x * q.x + q.y * q.y)),
+                        ];
+                        serde_json::json!({
+                            "supported": supports_eye_gaze,
+                            "active": a.is_active(&session, xr::Path::NULL).unwrap(),
+                            "valid": f.contains(xr::SpaceLocationFlags::ORIENTATION_VALID),
+                            "tracked": f.contains(xr::SpaceLocationFlags::ORIENTATION_TRACKED),
+                            "position": [loc.pose.position.x, loc.pose.position.y, loc.pose.position.z],
+                            "orientation": [q.x, q.y, q.z, q.w],
+                            "dir": dir,
+                        })
+                    }
+                    _ => serde_json::Value::Null,
+                };
                 let line = serde_json::json!({
                     "state": format!("{state:?}"),
                     "left": hand_json(hands[0]),
                     "right": hand_json(hands[1]),
+                    "gaze": gaze_json,
                 });
                 println!("{line}");
             }

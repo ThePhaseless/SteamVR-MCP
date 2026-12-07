@@ -93,7 +93,7 @@ pub fn tool_ready(tool: &str, r: &Readiness) -> Result<(), String> {
             checks(&CORE)?;
             holds(r.alvr_api, "the ALVR server is not running")
         }
-        "set_head_pose" | "move_head" | "animate_head" | "set_controller_pose" | "move_controller"
+        "set_head_pose" | "move_head" | "animate_head" | "set_eye_gaze" | "set_controller_pose" | "move_controller"
         | "animate_controller" | "set_controller_state" | "press_button" | "release_button" | "touch_button"
         | "set_trigger" | "set_grip" | "set_thumbstick" | "set_trackpad" | "set_finger_curl" | "set_hand_mode"
         | "set_hand_skeleton" | "set_hand_gesture" | "run_sequence" | "set_playspace" | "recenter"

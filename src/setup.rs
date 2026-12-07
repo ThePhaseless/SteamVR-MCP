@@ -1,4 +1,7 @@
-use crate::config::{Config, Paths};
+use crate::{
+    config::{Config, Paths},
+    eye_gaze,
+};
 use alvr_common::anyhow::{Context, Result, bail};
 use alvr_packets::{ClientConnectionsAction, PathValuePair, parse_path};
 use alvr_server_io::ServerSessionManager;
@@ -230,21 +233,45 @@ fn load_openvr_paths() -> Result<(PathBuf, Value)> {
     Ok((file, value))
 }
 
-fn external_drivers() -> Result<Value> {
-    Ok(load_openvr_paths()?.1.get("external_drivers").cloned().unwrap_or(Value::Null))
+/// `external_drivers` without `eye_gaze_dir`: the MCP's own driver is never part of the user's setup, so a snapshot
+/// that held it would put it back for good. Null and any other value pass through verbatim.
+fn external_drivers(eye_gaze_dir: &Path) -> Result<Value> {
+    let mut drivers = load_openvr_paths()?.1.get("external_drivers").cloned().unwrap_or(Value::Null);
+    if let Value::Array(list) = &mut drivers {
+        list.retain(|d| !d.as_str().is_some_and(|d| same_dir(Path::new(d), eye_gaze_dir)));
+    }
+    Ok(drivers)
 }
 
-/// Unregisters every other ALVR driver and registers `driver_dir`, as the dashboard's launch_steamvr does.
-fn register_driver(driver_dir: &Path) -> Result<()> {
+/// Unregisters every other ALVR driver and registers `driver_dir`, as the dashboard's launch_steamvr does, then
+/// the MCP's eye gaze driver in `eye_gaze_dir` after it.
+fn register_driver(driver_dir: &Path, eye_gaze_dir: &Path) -> Result<()> {
     let (file, mut json) = load_openvr_paths()?;
     let drivers = json.get_mut("external_drivers").with_context(|| format!("{} has no external_drivers", file.display()))?;
     let mut list: Vec<_> = alvr_server_io::from_openvr_paths(drivers)
         .into_iter()
-        .filter(|p| p != driver_dir && !p.to_string_lossy().to_lowercase().contains("alvr"))
+        .filter(|p| p != driver_dir && !same_dir(p, eye_gaze_dir) && !p.to_string_lossy().to_lowercase().contains("alvr"))
         .collect();
     list.push(driver_dir.to_owned());
+    list.push(eye_gaze_dir.to_owned());
     *drivers = alvr_server_io::to_openvr_paths(&list);
     write_json(&file, &json)
+}
+
+/// Writes the embedded eye gaze driver into `dir`, each file only when its bytes differ. write_atomic renames the new
+/// file into place, so a .so a running vrserver has mapped is never truncated.
+fn install_eye_gaze_driver(dir: &Path) -> Result<()> {
+    let bin = dir.join("bin/linux64");
+    fs::create_dir_all(&bin).with_context(|| bin.display().to_string())?;
+    for (path, bytes) in [
+        (dir.join("driver.vrdrivermanifest"), eye_gaze::MANIFEST.as_bytes()),
+        (bin.join("driver_mcp_eyegaze.so"), eye_gaze::DRIVER_SO),
+    ] {
+        if fs::read(&path).ok().as_deref() != Some(bytes) {
+            write_atomic(&path, bytes)?;
+        }
+    }
+    Ok(())
 }
 
 /// Writes `external_drivers` back verbatim, keeping the file's other fields.
@@ -421,7 +448,7 @@ fn take_snapshot(paths: &Paths) -> Result<RestoreState> {
         })
         .collect::<Result<_>>()?;
     Ok(RestoreState {
-        external_drivers: external_drivers()?,
+        external_drivers: external_drivers(&paths.eye_gaze_dir())?,
         vrsettings: BTreeMap::new(),
         vrsettings_file: Some(FileState::Contents(fs::read_to_string(&at.vrsettings).with_context(|| at.vrsettings.display().to_string())?)),
         session: Some(file_state(&at.session)?),
@@ -498,7 +525,7 @@ pub fn refresh_stale_snapshot(paths: &Paths) -> Result<bool> {
         return Ok(false);
     }
     let vrsettings = abs(paths.vrsettings_file(), NO_STEAM)?;
-    state.external_drivers = external_drivers()?;
+    state.external_drivers = external_drivers(&paths.eye_gaze_dir())?;
     state.vrsettings_file = Some(FileState::Contents(fs::read_to_string(&vrsettings).with_context(|| vrsettings.display().to_string())?));
     // an old restore.json's other paths were detected just now
     state.paths_detected |= state.paths.is_none();
@@ -528,8 +555,10 @@ pub fn prepare(paths: &Paths, values: &[PathValuePair], hostname: &str) -> Resul
     // 1. snapshot
     let snapshot_written = snapshot(paths)?.is_some();
 
-    // 2. driver registration
-    register_driver(&driver_dir)?;
+    // 2. driver registration; installed first, so a registered dir always has its files
+    let eye_dir = paths.eye_gaze_dir();
+    install_eye_gaze_driver(&eye_dir)?;
+    register_driver(&driver_dir, &eye_dir)?;
 
     // 3. vrcompositor wrapper
     let wrap = wrapped_vrcompositor(&compositor)?;

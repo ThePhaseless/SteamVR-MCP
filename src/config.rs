@@ -149,6 +149,14 @@ impl Paths {
     pub fn restore_file(&self) -> PathBuf {
         self.state_dir.join("restore.json")
     }
+
+    pub fn eye_gaze_dir(&self) -> PathBuf {
+        self.state_dir.join("mcp_eyegaze")
+    }
+
+    pub fn eye_gaze_socket(&self) -> PathBuf {
+        self.eye_gaze_dir().join(crate::eye_gaze::SOCKET)
+    }
 }
 
 #[cfg(test)]

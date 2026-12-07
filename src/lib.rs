@@ -4,6 +4,7 @@ pub mod applog;
 pub mod checks;
 pub mod clock;
 pub mod config;
+pub mod eye_gaze;
 pub mod hand;
 pub mod headset;
 pub mod lease;

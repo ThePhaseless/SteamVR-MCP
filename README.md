@@ -19,7 +19,7 @@ The server joins a stock ALVR 21 streamer as a headset client over loopback. Ste
 
 ## Build
 
-You need Rust 1.98 or newer, clang (for bindgen), pkg-config, and the ALSA and PipeWire development packages: `alsa-lib-devel pipewire-devel clang` on Fedora, `libasound2-dev libpipewire-0.3-dev clang pkg-config` on Debian and Ubuntu. Then:
+You need Rust 1.98 or newer, clang (for bindgen), a C++ compiler for the eye gaze driver (GCC 13 or newer, or clang), pkg-config, and the ALSA and PipeWire development packages: `alsa-lib-devel pipewire-devel clang gcc-c++` on Fedora, `libasound2-dev libpipewire-0.3-dev clang g++ pkg-config` on Debian and Ubuntu. The build runs `c++`; set `CXX` to use another compiler, for example `CXX=clang++`. Then:
 
 ```sh
 cargo build --release
@@ -152,7 +152,7 @@ Coordinates are SteamVR standing space: +Y up, -Z forward. Arguments use meters,
 | `vr_status` | Startup checks and the state of Steam, SteamVR, ALVR, the headset, the lease and the session clock. |
 | `vr_acquire` | Take or renew the SteamVR lease under a name you choose. |
 | `vr_release` | Give the lease up so another agent can take it. Refuses while this MCP runs a session; `vr_stop` already releases it. |
-| `vr_start` | Start Steam if needed, then SteamVR with ALVR and the headset, and return once it streams. Once past its preflight checks it resets the rig (poses, buttons, hands, playspace, proximity) to its defaults, so set poses after it. A start refused by those checks (no ALVR streamer, or a running Steam without `steam.env`) keeps the rig, and so does a start while the headset already streams. |
+| `vr_start` | Start Steam if needed, then SteamVR with ALVR and the headset, and return once it streams. Once past its preflight checks it resets the rig (poses, buttons, hands, playspace, proximity, eye gaze) to its defaults, so set poses after it. A start refused by those checks (no ALVR streamer, or a running Steam without `steam.env`) keeps the rig, and so does a start while the headset already streams. |
 | `vr_stop` | Shut SteamVR down and disconnect the headset. Ask the Steam that `vr_start` started to exit, with SIGTERM to its client if it ignores that. |
 | `vr_restore` | Put back the SteamVR and ALVR setup from before the first `vr_start`, and report whether all of it is back. |
 | `set_alvr_settings` | Set ALVR session values by path in a `vr_start` session, restarting SteamVR when ALVR needs it. |
@@ -173,6 +173,7 @@ Coordinates are SteamVR standing space: +Y up, -Z forward. Arguments use meters,
 | `set_head_pose` | Set the head pose. |
 | `move_head` | Move the head relative to its pose. |
 | `animate_head` | Move the head through waypoints over time. |
+| `set_eye_gaze` | Set where the eyes look relative to the head (yaw and pitch with `set_head_pose`'s signs, each within -90 and 90 degrees), or report the gaze as lost. OpenXR apps read it through `XR_EXT_eye_gaze_interaction`. |
 | `set_proximity` | Tell SteamVR the headset is worn or taken off. |
 | `set_playspace` | Set the play area size. |
 | `recenter` | Send the play area to ALVR again, which recenters. |
@@ -201,14 +202,14 @@ Coordinates are SteamVR standing space: +Y up, -Z forward. Arguments use meters,
 | `set_hand_mode` | Per hand, hold a controller or be a bare tracked hand. |
 | `set_hand_skeleton` | Send raw 26-joint hand data. |
 | `set_hand_gesture` | Pose a hand with a named gesture (open, fist, point, pinch, thumbs_up) or custom curls. |
-| `run_sequence` | Run timed steps of the head, controller and hand tools, all checked before any runs. |
+| `run_sequence` | Run timed steps of the head, eye gaze, controller and hand tools, all checked before any runs. |
 
 ### Observation
 
 | Tool | What it does |
 | --- | --- |
 | `screenshot` | PNG from `headset` (what the headset receives, about 18 frames after a fresh keyframe; the default) or `compositor` (SteamVR's uncompressed scene textures). There is no desktop or window source. |
-| `get_tracked_state` | What SteamVR tracks: devices, poses, velocities, skeletons and curls, the scene app. |
+| `get_tracked_state` | What SteamVR tracks: devices, poses, velocities, skeletons and curls, the scene app. The hmd's `supports_eye_gaze` says whether SteamVR advertises `XR_EXT_eye_gaze_interaction`, and `eye_gaze` is the gaze the MCP's headset sends (yaw, pitch, tracked), `null` while it does not stream. |
 | `get_haptics` | Haptic events the app sent. |
 | `get_frame_timing` | SteamVR compositor frame timings, frame counts and ALVR latency statistics over a window. |
 | `get_logs` | ALVR events plus the tails of SteamVR's vrserver, vrcompositor and vrmonitor logs. |
@@ -241,6 +242,9 @@ Each tool's full description, with every argument and limit, is in its MCP schem
 - The MCP talks only to the ALVR that this user's vrserver hosts. Any other listener on ALVR's port gets `not ours: the ALVR on port N does not belong to this user's SteamVR`. Responses are capped at 8 MiB, and a request ALVR leaves unanswered fails with its method and route, for example `GET /api/version: ALVR accepted the connection but did not answer within 10 s`.
 - An OpenVR call that never returns (a wedged vrserver) stays counted. Until it returns, OpenVR reads and `launch_app` fail at once, and `vr_status` warns `OpenVR client wedged (an OpenVR call never returned); restart the MCP`.
 - `record_audio` and `audio_level` hear the whole default output, other apps included. WAV files stay in the MCP's private runtime dir until logout.
+- Eye gaze goes through a small OpenVR driver of the MCP's own, `mcp_eyegaze`, which attaches an eye tracking component to ALVR's headset; stock ALVR 21 publishes none. From each stream start SteamVR advertises eye gaze support to games, with the gaze invalid until `set_eye_gaze`, like an eye-tracked headset before calibration. About 1 s after the stream stops, the gaze goes inactive.
+- SteamVR loads the eye gaze driver only when it starts with the driver registered, as after a cold `vr_start`. An adopted SteamVR without it ignores `set_eye_gaze` until `vr_stop` and `vr_start`; `vr_start` notes this, and the hmd's `supports_eye_gaze` stays false.
+- The eye gaze driver stays inert unless `forcedDriver` is `alvr_server`, so a registration left behind does nothing for another headset. Its lines in vrserver's log (`get_logs` with `source: "vrserver"`) start with `mcp_eyegaze:`.
 
 ### Session watcher
 
@@ -265,7 +269,7 @@ These come from testing, and no test checks them. They may differ by game, GPU o
 The first `vr_start` saves a snapshot to `$XDG_STATE_HOME/SteamVR-MCP/restore.json` (usually `~/.local/state/SteamVR-MCP/`). The snapshot holds:
 
 - the absolute paths of `steamvr.vrsettings`, the ALVR session file, `vrcompositor` and the ALVR driver, as found at that start;
-- the `external_drivers` list from `openvrpaths.vrpath`;
+- the `external_drivers` list from `openvrpaths.vrpath`, without the MCP's eye gaze driver, which a snapshot never records;
 - the whole `steamvr.vrsettings`;
 - the ALVR session file and the `session_old.json` and `session_invalid.json` next to it, which ALVR overwrites, plus the names of files that ALVR creates in that directory while the MCP writes its session;
 - the `vrcompositor` wrapper symlink an older ALVR left, if SteamVR had one.
@@ -280,7 +284,8 @@ Later starts keep the snapshot, with one exception. When a cold `vr_start` finds
 
 A cold `vr_start` then:
 
-- registers the pinned ALVR driver in `openvrpaths.vrpath`, dropping any other driver whose path contains `alvr`. The other drivers keep their order, and ALVR's goes last;
+- registers the pinned ALVR driver in `openvrpaths.vrpath`, dropping any other driver whose path contains `alvr`. The other drivers keep their order, and ALVR's goes after them;
+- writes the MCP's eye gaze driver (its manifest and `.so`) to `$XDG_STATE_HOME/SteamVR-MCP/mcp_eyegaze/` and registers it in `external_drivers` right after ALVR's. The driver creates its socket, `gaze.sock`, in that directory;
 - sets `forcedDriver` to `alvr_server` in `steamvr.vrsettings`;
 - clears `blocked_by_safe_mode` for the ALVR driver, and SteamVR's safe-mode blocks on other drivers (SteamVR 2.18.4 otherwise stops the launch on a desktop dialog; `vr_status` lists the ones present as `blocked_drivers`);
 - unwraps the `vrcompositor` wrapper an older ALVR left, if there is one;
@@ -293,7 +298,7 @@ The MCP writes `restore.json`, `steamvr.vrsettings`, `openvrpaths.vrpath` and th
 
 It also keeps its own files:
 
-- `$XDG_STATE_HOME/SteamVR-MCP/`: `restore.json`, the OpenVR action manifest (`openvr/`), compositor screenshots (`screenshots/`) and Proton launch logs (`runs/`).
+- `$XDG_STATE_HOME/SteamVR-MCP/`: `restore.json`, the OpenVR action manifest (`openvr/`), the eye gaze driver and its socket (`mcp_eyegaze/`), compositor screenshots (`screenshots/`) and Proton launch logs (`runs/`).
 - `$XDG_RUNTIME_DIR/SteamVR-MCP/`: the lease, the `alvr_dashboard` link and audio recordings (`audio/`). This is a tmpfs that goes away at logout.
 
 ### vr_stop
@@ -312,7 +317,7 @@ It does not put your setup back. After `vr_stop`, SteamVR still has the ALVR dri
 
 ### vr_restore
 
-`vr_restore` writes back everything in `restore.json` to the paths recorded there: the driver list, the whole `steamvr.vrsettings`, the ALVR session files and the `vrcompositor` wrapper. It removes the files ALVR created. Anything you changed in SteamVR's settings, the driver list or the ALVR session between the first `vr_start` and `vr_restore` is lost. It returns `restored` and `notes`. When everything is back it deletes `restore.json`, releases the lease and reports `restored: true`, and the next `vr_start` takes a fresh snapshot.
+`vr_restore` writes back everything in `restore.json` to the paths recorded there: the driver list, the whole `steamvr.vrsettings`, the ALVR session files and the `vrcompositor` wrapper. It removes the files ALVR created. Writing back the driver list removes the eye gaze driver's registration; its files stay in `mcp_eyegaze/`, unregistered. Anything you changed in SteamVR's settings, the driver list or the ALVR session between the first `vr_start` and `vr_restore` is lost. It returns `restored` and `notes`. When everything is back it deletes `restore.json`, releases the lease and reports `restored: true`, and the next `vr_start` takes a fresh snapshot.
 
 It reports `restored: false` and keeps both `restore.json` and the lease when:
 
@@ -387,6 +392,7 @@ Common errors at run time:
 - `vr_restore` refuses with `SteamVR processes still run (...)`, `a vr_start session runs` or `vr_start is running`: call `vr_stop` first.
 - `vr_start` refuses over `restore.json` (it does not parse, is partial, or records other paths), or a file `is read-only`: see [What it changes on your system](#what-it-changes-on-your-system) and [vr_restore](#vr_restore).
 - `vr_status` warns that the session ended, a restart failed, or the watchdog gave up or the headset stayed quiet: see [Session watcher](#session-watcher). Run `vr_start`.
+- `set_eye_gaze` succeeds but the hmd's `supports_eye_gaze` stays false: read the `mcp_eyegaze:` lines in `get_logs` with `source: "vrserver"`. When the socket path `$XDG_STATE_HOME/SteamVR-MCP/mcp_eyegaze/gaze.sock` is longer than 107 bytes, the driver logs that and stays inert, so eye gaze is unavailable; use a shorter `$XDG_STATE_HOME` under your home directory. When `vr_start` noted that SteamVR runs without the MCP's eye gaze driver, run `vr_stop`, then `vr_start`.
 
 ## Limitations
 
@@ -398,7 +404,8 @@ Common errors at run time:
 - Compositor screenshots fail for some OpenXR and Proton scene apps; the `headset` source works for all of them.
 - With an adopted SteamVR, a button held by an earlier stream can stay pressed even after `vr_start` resets the rig: SteamVR's driver keeps the last value, and ALVR's new stream drops a release it never saw pressed. Only `vr_stop` clears it.
 - The watchdog restarts SteamVR at most 3 times per `vr_start`. After that, a headset that keeps dropping needs a new `vr_start`.
-- Not covered: Monado, WiVRn, an OpenXR API layer, Windows, Flatpak Steam, headless or CI use, Steam Frame controllers, desktop or window capture, eye, face and body tracking, and more than one virtual headset.
+- Not covered: Monado, WiVRn, an OpenXR API layer, Windows, Flatpak Steam, headless or CI use, Steam Frame controllers, desktop or window capture, face and body tracking, and more than one virtual headset.
+- Eye gaze is one combined gaze direction. Per-eye openness and OpenVR-side eye tracking input are not sent.
 
 ## Development
 
@@ -442,6 +449,7 @@ The `xr_probe` example is a native OpenXR app that the live tests use to check i
 ## Third-party files
 
 - `vendor/openvr/openvr_capi.h` is Valve's OpenVR SDK 2.15.6 C header, as ALVR's `openvr` submodule pins it, under the BSD 3-clause license in `vendor/openvr/LICENSE`.
+- `vendor/openvr/openvr_driver.h` is Valve's OpenVR SDK 2.18.4 driver header (ValveSoftware/openvr commit `89a78f22`), unchanged, under the same license.
 - `examples/xr_probe.rs` and its shaders in `examples/xr_probe/` are adapted from the Vulkan example of [openxrs](https://github.com/Ralith/openxrs) 0.22, by Benjamin Saunders and the openxrs contributors, Copyright (c) 2020 The openxrs Developers, used under MIT OR Apache-2.0. The MIT permission notice that covers it is the same text as this repository's [LICENSE-MIT](LICENSE-MIT); the changes are listed at the top of `examples/xr_probe.rs`.
 - `tests/fixtures/red_blue.h264` is a synthetic one-frame x264 encode; the command that makes it is next to the test in `src/headset.rs`.
 

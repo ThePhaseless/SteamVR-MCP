@@ -1329,6 +1329,11 @@ impl Stack {
         self.state.lock().headset.as_ref().map(Headset::status)
     }
 
+    /// The eye gaze the headset sends, None while it does not stream.
+    pub fn eye_gaze(&self) -> Option<rig::EyeGaze> {
+        self.headset_status().is_some_and(|h| h.streaming).then(|| self.rig.lock().eye_gaze())
+    }
+
     fn check_version(&self) -> Result<()> {
         let version = self.api().version()?;
         if !alvr_api::compatible(&version) {
@@ -1437,11 +1442,12 @@ impl Stack {
         // ClientCoreContext::new writes the client session.json that client_hostname reads, so a client exists first
         if up == HeadsetUp::BeforeLaunch {
             // resume: a failed cold start can leave its client paused
-            self.state.lock().headset.get_or_insert_with(|| Headset::start(Arc::clone(&self.rig))).resume();
+            let sock = self.paths().eye_gaze_socket(); // before the state lock: paths() takes its own
+            self.state.lock().headset.get_or_insert_with(|| Headset::start(Arc::clone(&self.rig), sock)).resume();
         } else {
             // as in restart_steamvr: the client stays paused until ALVR's HMD is active
             let taken = self.state.lock().headset.take(); // own statement: the guard must not outlive it
-            let h = taken.unwrap_or_else(|| Headset::start(Arc::clone(&self.rig)));
+            let h = taken.unwrap_or_else(|| Headset::start(Arc::clone(&self.rig), self.paths().eye_gaze_socket()));
             if let Some(h) = self.paused(h) {
                 self.state.lock().headset.get_or_insert(h);
             }
@@ -1472,6 +1478,9 @@ impl Stack {
             self.check_stop(epoch)?;
             self.check_version()?;
             setup::snapshot(&self.paths())?;
+            if !steamvr::vrserver_has_eye_gaze() {
+                report.notes.push("this SteamVR runs without the MCP's eye gaze driver, so set_eye_gaze reaches no app; vr_stop, then vr_start loads it".into());
+            }
             report.adopted = true;
             // shortcut: ALVR TCP EOF spin (sockets/src/stream_socket/tcp.rs:137-147) leaves the server stuck Disconnecting, and
             // such a server may never answer a write, so decide before any POST; drop when fixed upstream
@@ -1546,10 +1555,11 @@ impl Stack {
                     HMD_ACTIVATION_WAIT.as_secs()
                 ));
             }
+            let sock = self.paths().eye_gaze_socket(); // before the state lock: paths() takes its own
             let mut state = self.state.lock(); // managing is read under the same lock as the resume, so vr_stop cannot leave a client behind
             match headset_step(state.managing, state.headset.is_some()) {
                 HeadsetStep::Resume => state.headset.iter().for_each(Headset::resume),
-                HeadsetStep::StartNew => state.headset = Some(Headset::start(Arc::clone(&self.rig))),
+                HeadsetStep::StartNew => state.headset = Some(Headset::start(Arc::clone(&self.rig), sock)),
                 HeadsetStep::Skip => (),
             }
         }
@@ -2147,7 +2157,7 @@ impl Stack {
         let managing = self.state.lock().managing;
         let headset = match headset_step(managing, headset.is_some()) {
             HeadsetStep::Resume => headset.inspect(Headset::resume),
-            HeadsetStep::StartNew => Some(Headset::start(Arc::clone(&self.rig))),
+            HeadsetStep::StartNew => Some(Headset::start(Arc::clone(&self.rig), self.paths().eye_gaze_socket())),
             HeadsetStep::Skip => {
                 if let Some(h) = headset {
                     self.dispose(h);

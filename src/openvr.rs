@@ -65,6 +65,8 @@ pub struct Device {
     pub angular_velocity: [f32; 3],
     /// Only for the hmd: the last worn (true) or removed (false) event SteamVR sent, None before any.
     pub head_proximity: Option<bool>,
+    /// Only for the hmd: whether SteamVR advertises XR_EXT_eye_gaze_interaction (prop 6009).
+    pub supports_eye_gaze: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -381,6 +383,10 @@ impl OpenVr {
             linear_velocity: p.vVelocity.v,
             angular_velocity: p.vAngularVelocity.v,
             head_proximity: if class == "hmd" { self.head_proximity.get() } else { None },
+            supports_eye_gaze: (class == "hmd").then(|| {
+                let mut err = 0;
+                call!(self.system, GetBoolTrackedDeviceProperty, index, ETrackedDeviceProperty_Prop_SupportsXrEyeGazeInteraction_Bool, &mut err)
+            }),
         })
     }
 

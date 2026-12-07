@@ -122,6 +122,11 @@ pub fn vrserver_has_alvr() -> bool {
     pids_named("vrserver").into_iter().any(|pid| has_mapped(pid, "driver_alvr_server.so"))
 }
 
+/// Whether a running vrserver loaded the MCP's eye gaze driver; an adopted SteamVR may lack it.
+pub fn vrserver_has_eye_gaze() -> bool {
+    pids_named("vrserver").into_iter().any(|pid| has_mapped(pid, "driver_mcp_eyegaze.so"))
+}
+
 pub fn is_steam_running() -> bool {
     !pids_named("steam").is_empty()
 }

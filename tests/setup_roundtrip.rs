@@ -10,6 +10,7 @@ use std::{
 };
 use steamvr_mcp::{
     config::{Config, Paths},
+    eye_gaze,
     setup::{prepare, refresh_stale_snapshot, restore, session_values, snapshot},
 };
 
@@ -74,7 +75,7 @@ fn prepare_then_restore_round_trips() {
     assert!(report.snapshot_written && report.unwrapped_vrcompositor);
 
     let after = Snap::take(&f.paths);
-    assert_eq!(after.openvrpaths["external_drivers"], json!([f.paths.driver_dir().unwrap()]));
+    assert_eq!(after.openvrpaths["external_drivers"], json!([f.paths.driver_dir().unwrap(), f.paths.eye_gaze_dir()]));
     assert!(after.vrcompositor_target.is_none() && !after.vrcompositor_real_exists);
     assert!(f.paths.vrcompositor().unwrap().is_file());
     assert_eq!(after.vrsettings[0], Some(json!("alvr_server")));
@@ -142,7 +143,10 @@ fn null_external_drivers_round_trips() {
     assert_eq!(before.openvrpaths["external_drivers"], Value::Null);
     let values = session_values(&Config::default()).unwrap();
     prepare(&f.paths, &values, HOST).unwrap();
-    assert_eq!(Snap::take(&f.paths).openvrpaths["external_drivers"], json!([f.paths.driver_dir().unwrap()]));
+    assert_eq!(
+        Snap::take(&f.paths).openvrpaths["external_drivers"],
+        json!([f.paths.driver_dir().unwrap(), f.paths.eye_gaze_dir()])
+    );
     restore(&f.paths, false).unwrap();
     assert_eq!(Snap::take(&f.paths), before);
     fs::remove_dir_all(&f.root).ok();
@@ -345,6 +349,55 @@ fn a_stale_snapshot_is_replaced() {
     // what the check never looked at comes back as first recorded: the original session, the wrapper, no session_old.json
     assert_eq!(Snap::take(&f.paths), Snap { openvrpaths: now.openvrpaths, vrsettings: now.vrsettings, ..before });
     fs::remove_dir_all(&f.root).ok();
+}
+
+#[test]
+fn prepare_installs_and_registers_the_eye_gaze_driver() {
+    let f = fixture("eyegaze", |v20| json!([v20]));
+    let before = Snap::take(&f.paths);
+    prep(&f.paths);
+    let dir = f.paths.eye_gaze_dir();
+    assert!(dir.starts_with(&f.root), "nothing outside the temp root: {}", dir.display());
+    assert_eq!(fs::read_to_string(dir.join("driver.vrdrivermanifest")).unwrap(), eye_gaze::MANIFEST);
+    assert_eq!(fs::read(dir.join("bin/linux64/driver_mcp_eyegaze.so")).unwrap(), eye_gaze::DRIVER_SO);
+    restore(&f.paths, false).unwrap();
+    assert_eq!(Snap::take(&f.paths), before);
+    fs::remove_dir_all(&f.root).ok();
+}
+
+#[test]
+fn a_snapshot_never_records_the_eye_gaze_driver() {
+    let f = fixture("eyegazesnap", |v20| json!([v20]));
+    let v20 = f.root.join("alvr20/lib64/alvr");
+    set_external_drivers(&f, json!([v20, f.paths.eye_gaze_dir()]));
+    prep(&f.paths);
+    restore(&f.paths, false).unwrap();
+    assert_eq!(Snap::take(&f.paths).openvrpaths["external_drivers"], json!([v20]));
+    fs::remove_dir_all(&f.root).ok();
+}
+
+#[test]
+fn a_refreshed_snapshot_never_records_the_eye_gaze_driver() {
+    let f = fixture("eyegazestale", |v20| json!([v20]));
+    prep(&f.paths);
+    // the user put SteamVR back by hand, and our entry lingered
+    let v20 = f.root.join("alvr20/lib64/alvr");
+    set_external_drivers(&f, json!([v20, f.paths.eye_gaze_dir()]));
+    let vrsettings = f.paths.vrsettings_file().unwrap();
+    fs::write(&vrsettings, r#"{"steamvr":{"x":2}}"#).unwrap();
+
+    assert!(refresh_stale_snapshot(&f.paths).unwrap(), "our lingering entry does not keep a stale snapshot");
+    restore(&f.paths, false).unwrap();
+    assert_eq!(Snap::take(&f.paths).openvrpaths["external_drivers"], json!([v20]));
+    assert_eq!(fs::read_to_string(&vrsettings).unwrap(), r#"{"steamvr":{"x":2}}"#);
+    fs::remove_dir_all(&f.root).ok();
+}
+
+fn set_external_drivers(f: &Fixture, drivers: Value) {
+    let vrpath = f.root.join("xdg/openvr/openvrpaths.vrpath");
+    let mut openvr: Value = serde_json::from_str(&fs::read_to_string(&vrpath).unwrap()).unwrap();
+    openvr["external_drivers"] = drivers;
+    fs::write(&vrpath, openvr.to_string()).unwrap();
 }
 
 fn strip_paths(paths: &Paths, edit: impl FnOnce(&mut serde_json::Map<String, Value>)) {

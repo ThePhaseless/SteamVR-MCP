@@ -343,6 +343,35 @@ pub struct TrackpadArgs {
     pub touch: Option<bool>,
 }
 
+/// Where the eyes look, relative to the head.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct EyeGazeArgs {
+    /// Degrees, -90 to 90, relative to the head; positive looks left (about +Y). Default 0.
+    #[serde(default)]
+    pub yaw: f32,
+    /// Degrees, -90 to 90; positive looks up (about +X). Default 0.
+    #[serde(default)]
+    pub pitch: f32,
+    /// Default true; false reports the gaze as lost: invalid and untracked.
+    pub tracked: Option<bool>,
+}
+
+/// The gaze the headset sends, in degrees relative to the head. The default (0, 0, untracked) is invalid.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct EyeGaze {
+    pub yaw: f32,
+    pub pitch: f32,
+    pub tracked: bool,
+}
+
+impl EyeGaze {
+    /// A unit vector in head space (-Z forward, +Y up), in `euler_quat`'s rotation order so the signs match the pose tools.
+    pub fn direction(&self) -> [f32; 3] {
+        (Quat::from_euler(EulerRot::YXZ, self.yaw.to_radians(), self.pitch.to_radians(), 0.0) * Vec3::NEG_Z).to_array()
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "action", content = "args", rename_all = "snake_case")]
 pub enum RigAction {
@@ -364,6 +393,7 @@ pub enum RigAction {
     SetGrip(GripArgs),
     SetThumbstick(AxisArgs),
     SetTrackpad(TrackpadArgs),
+    SetEyeGaze(EyeGazeArgs),
 }
 
 /// One timed action of `run_sequence`: any rig tool, by name, with its arguments.
@@ -372,7 +402,7 @@ pub enum RigAction {
 pub struct SequenceStep {
     /// Seconds from the start of the sequence, 0 to 600.
     pub at_s: f32,
-    /// A rig tool's name: set_head_pose, animate_controller, set_trigger, set_finger_curl, ...
+    /// A rig tool's name: set_head_pose, animate_controller, set_trigger, set_finger_curl, set_eye_gaze, ...
     pub action: String,
     /// That tool's arguments.
     #[serde(default)]
@@ -597,6 +627,7 @@ pub struct Rig {
     playspace: Vec2,
     /// Set until the tracking thread sends it.
     playspace_pending: bool,
+    eye_gaze: EyeGaze,
     /// What the headset reports as worn at every stream start; here because the rig outlives headset restarts (not a new vr_start session).
     pub on_head: bool,
     /// Orders proximity sends so the latest wins, without holding the rig lock across a blocking socket write.
@@ -620,6 +651,7 @@ impl Rig {
             pending: vec![],
             playspace: Vec2::ONE,
             playspace_pending: false,
+            eye_gaze: EyeGaze::default(),
             on_head: true,
             proximity_send: Arc::default(),
         }
@@ -651,6 +683,10 @@ impl Rig {
     /// The area to send, once per `set_playspace` or `recenter`.
     pub fn take_playspace(&mut self) -> Option<Vec2> {
         std::mem::take(&mut self.playspace_pending).then_some(self.playspace)
+    }
+
+    pub fn eye_gaze(&self) -> EyeGaze {
+        self.eye_gaze
     }
 
     /// Where a controller pose given `relative_to` lands in the playspace.
@@ -739,6 +775,12 @@ impl Rig {
                 c.check()?;
                 let h = &mut self.hands[a.hand as usize];
                 (h.curls, h.raw) = (Some(c), None);
+            }
+            RigAction::SetEyeGaze(a) => {
+                if ![a.yaw, a.pitch].iter().all(|v| (-90.0..=90.0).contains(v)) {
+                    return Err("yaw and pitch must be within -90 and 90 degrees".into());
+                }
+                self.eye_gaze = EyeGaze { yaw: a.yaw, pitch: a.pitch, tracked: a.tracked.unwrap_or(true) };
             }
             _ => unreachable!("input actions return above"),
         }
@@ -1104,6 +1146,46 @@ mod tests {
         assert_eq!(all.len(), 5);
     }
 
+    fn eye_gaze(yaw: f32, pitch: f32, tracked: Option<bool>) -> RigAction {
+        RigAction::SetEyeGaze(EyeGazeArgs { yaw, pitch, tracked })
+    }
+
+    #[test]
+    fn eye_gaze_starts_invalid_and_resets() {
+        let (mut rig, now) = (Rig::new(), Instant::now());
+        assert_eq!(rig.eye_gaze(), EyeGaze { yaw: 0.0, pitch: 0.0, tracked: false });
+        rig.apply(eye_gaze(10.0, -5.0, None), now).unwrap();
+        assert_eq!(rig.eye_gaze(), EyeGaze { yaw: 10.0, pitch: -5.0, tracked: true }, "tracked by default");
+        rig.reset();
+        assert_eq!(rig.eye_gaze(), EyeGaze::default());
+    }
+
+    #[test]
+    fn eye_gaze_direction_matches_the_head_pose_signs() {
+        let dir = |yaw, pitch| Vec3::from_array(EyeGaze { yaw, pitch, tracked: true }.direction());
+        assert!(close(dir(90.0, 0.0), Vec3::NEG_X), "positive yaw looks left");
+        assert!(close(dir(0.0, 30.0), Vec3::new(0.0, 0.5, -(3f32.sqrt() / 2.0))), "positive pitch looks up");
+        let (mut rig, now) = (Rig::new(), Instant::now());
+        for (yaw, pitch) in [(20.0, -10.0), (-30.0, 15.0), (45.0, 60.0), (-90.0, -90.0)] {
+            rig.apply(RigAction::SetHeadPose(PoseArgs { yaw: Some(yaw), pitch: Some(pitch), ..pose_at([0.0, 1.6, 0.0]) }), now).unwrap();
+            rig.apply(eye_gaze(yaw, pitch, None), now).unwrap();
+            let head = motion(&mut rig, now, *HEAD_ID).unwrap().pose.orientation * Vec3::NEG_Z;
+            assert!(close(Vec3::from_array(rig.eye_gaze().direction()), head), "{yaw} {pitch}");
+        }
+    }
+
+    #[test]
+    fn eye_gaze_refuses_bad_angles() {
+        let (mut rig, now) = (Rig::new(), Instant::now());
+        for (yaw, pitch) in [(f32::NAN, 0.0), (0.0, f32::NAN), (91.0, 0.0), (0.0, -120.0), (f32::INFINITY, 0.0)] {
+            let err = rig.apply(eye_gaze(yaw, pitch, None), now).unwrap_err();
+            assert_eq!(err, "yaw and pitch must be within -90 and 90 degrees", "{yaw} {pitch}");
+        }
+        assert_eq!(rig.eye_gaze(), EyeGaze::default(), "a refused call changes nothing");
+        rig.apply(eye_gaze(-90.0, 90.0, Some(false)), now).unwrap();
+        assert_eq!(rig.eye_gaze(), EyeGaze { yaw: -90.0, pitch: 90.0, tracked: false });
+    }
+
     #[test]
     fn rig_action_json_shape() {
         let a: RigAction = serde_json::from_str(
@@ -1204,6 +1286,15 @@ mod tests {
         assert!(plan_sequence((0..257).map(|_| t(0.0, "left")).collect(), &Rig::new()).is_err());
         let err = plan_sequence(vec![t(0.0, "left"), step(1.0, "screenshot", serde_json::json!({}))], &Rig::new()).unwrap_err();
         assert!(err.starts_with("step 1"), "{err}");
+    }
+
+    #[test]
+    fn sequence_checks_eye_gaze() {
+        let gaze = |yaw| step(0.0, "set_eye_gaze", serde_json::json!({ "yaw": yaw }));
+        let plan = plan_sequence(vec![gaze(10)], &Rig::new()).unwrap();
+        assert!(matches!(plan[0].1, RigAction::SetEyeGaze(EyeGazeArgs { pitch: 0.0, tracked: None, .. })));
+        let err = plan_sequence(vec![gaze(0), gaze(120)], &Rig::new()).unwrap_err();
+        assert!(err.starts_with("step 1:") && err.contains("yaw and pitch"), "{err}");
     }
 
     #[test]

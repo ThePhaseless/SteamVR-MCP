@@ -16,4 +16,19 @@ fn main() {
         .expect("bindgen on openvr_capi.h")
         .write_to_file(out)
         .unwrap();
+
+    // The eye gaze driver loads into vrserver; -nostdlib++ with --no-undefined keeps libstdc++ out of it.
+    let src = "driver/mcp_eyegaze.cpp";
+    println!("cargo:rerun-if-changed={src}");
+    println!("cargo:rerun-if-changed=vendor/openvr/openvr_driver.h");
+    println!("cargo:rerun-if-env-changed=CXX");
+    let so = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("driver_mcp_eyegaze.so");
+    let cxx = std::env::var("CXX").unwrap_or_else(|_| "c++".into());
+    let status = std::process::Command::new(&cxx)
+        .args(["-std=c++17", "-O2", "-shared", "-fPIC", "-fvisibility=hidden", "-fno-exceptions", "-fno-rtti"])
+        .args(["-fno-threadsafe-statics", "-nostdlib++", "-Wl,--no-undefined", "-Wall", "-Ivendor/openvr", src, "-o"])
+        .arg(&so)
+        .status()
+        .unwrap_or_else(|e| panic!("cannot run the C++ compiler {cxx}: {e}; set CXX to a GCC 13+ or clang C++ compiler"));
+    assert!(status.success(), "C++ compiler failed on {src}; set CXX to a GCC 13+ or clang C++ compiler");
 }
