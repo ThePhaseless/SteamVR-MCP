@@ -173,24 +173,42 @@ pub fn in_window(timings: &[FrameTiming], window_s: f64) -> Vec<&FrameTiming> {
     finite.into_iter().filter(|t| t.system_s >= newest - window_s).collect()
 }
 
-/// The frames within `window_s` of the newest, or None when there are none.
-pub fn summarize(timings: &[FrameTiming], window_s: f64) -> Option<CompositorSummary> {
+/// The frames within `window_s` of the newest, and a note when their client_frame_interval_ms (time between
+/// WaitGetPoses calls, far shorter than a frame for an OpenXR app) disagrees with their frame interval.
+/// fps and interval_ms come from the system_s steps between consecutive frames, one app frame each; with no
+/// step (fewer than 2 frames), from `presents`, the compositor's presents over the window, / window_s.
+/// None when there is no frame, or no step and no presents.
+pub fn summarize(timings: &[FrameTiming], window_s: f64, presents: Option<u64>) -> Option<(CompositorSummary, Option<String>)> {
     let kept = in_window(timings, window_s);
     if kept.is_empty() {
         return None;
     }
-    let mean = kept.iter().map(|t| t.client_frame_interval_ms).sum::<f32>() / kept.len() as f32;
-    Some(CompositorSummary {
+    // Subtract in f64 first: system_s is seconds since boot, too large for f32 to keep milliseconds.
+    let mut steps: Vec<f32> = kept.windows(2).map(|w| ((w[1].system_s - w[0].system_s) * 1000.0) as f32).filter(|ms| *ms > 0.0).collect();
+    if steps.is_empty() {
+        steps.push((1000.0 * window_s / presents.filter(|p| *p > 0)? as f64) as f32);
+    }
+    let fps = 1000.0 * steps.len() as f32 / steps.iter().sum::<f32>();
+    let interval_ms = spread(&mut steps);
+    let client = spread(&mut kept.iter().map(|t| t.client_frame_interval_ms).collect::<Vec<_>>()).p50;
+    let note = (!(0.5..=2.0).contains(&(client / interval_ms.p50))).then(|| {
+        format!(
+            "compositor: client_frame_interval_ms (OpenVR's time between WaitGetPoses calls) has p50 {client:.2} ms, but frames are {:.2} ms apart by system_s, which fps and interval_ms use",
+            interval_ms.p50
+        )
+    });
+    let summary = CompositorSummary {
         frames: kept.len(),
-        fps: 1000.0 / mean,
-        interval_ms: spread(&mut kept.iter().map(|t| t.client_frame_interval_ms).collect::<Vec<_>>()),
+        fps,
+        interval_ms,
         gpu_ms: spread(&mut kept.iter().map(|t| t.total_render_gpu_ms).collect::<Vec<_>>()),
         dropped: kept.iter().map(|t| t.num_dropped_frames).sum(),
         mispresented: kept.iter().map(|t| t.num_mis_presented).sum(),
         reprojected: kept.iter().filter(|t| t.reprojection_flags != 0).count(),
         nominal_hz: None,
         throttled: None,
-    })
+    };
+    Some((summary, note))
 }
 
 /// Adds one GetFrameTimings read to `seen` by frame_index; a later read wins, as SteamVR still
@@ -604,10 +622,52 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        let s = summarize(&timings, 1.05).unwrap();
+        let (s, note) = summarize(&timings, 1.05, None).unwrap();
         assert_eq!((s.frames, s.dropped, s.reprojected), (95, 9, 9));
-        assert!((s.fps - 90.09).abs() < 0.01, "{}", s.fps);
+        assert!((s.fps - 90.0).abs() < 0.01, "{}", s.fps);
         assert_eq!((s.gpu_ms.p50, s.gpu_ms.p95, s.gpu_ms.p99), (5.0, 5.0, 5.0));
+        assert_eq!(note, None, "client interval matches the frame steps");
+    }
+
+    #[test]
+    fn summarize_takes_fps_from_system_s_steps() {
+        // An OpenXR app at 72 Hz: WaitGetPoses runs well under a millisecond apart.
+        let timings: Vec<FrameTiming> = (0..128)
+            .map(|i| FrameTiming {
+                frame_index: i,
+                system_s: 1000.0 + f64::from(i) * 0.013889,
+                client_frame_interval_ms: [0.37, 0.65, 1.32][i as usize % 3],
+                ..Default::default()
+            })
+            .collect();
+        let (s, note) = summarize(&timings, 4.2, Some(303)).unwrap();
+        assert!((s.fps - 72.0).abs() < 0.1, "{}", s.fps);
+        assert!((s.interval_ms.p50 - 13.889).abs() < 0.01, "{:?}", s.interval_ms);
+        assert_eq!(throttled(s.fps, Some(72.0)), Some(false));
+        assert!(note.is_some_and(|n| n.contains("client_frame_interval_ms")));
+    }
+
+    #[test]
+    fn summarize_sees_a_throttled_app() {
+        let timings: Vec<FrameTiming> = (0..64)
+            .map(|i| FrameTiming { system_s: 1000.0 + f64::from(i) * 0.027778, client_frame_interval_ms: 27.8, ..Default::default() })
+            .collect();
+        let (s, note) = summarize(&timings, 4.2, None).unwrap();
+        assert!((s.fps - 36.0).abs() < 0.1, "{}", s.fps);
+        assert_eq!(throttled(s.fps, Some(72.0)), Some(true));
+        assert_eq!(note, None);
+    }
+
+    #[test]
+    fn summarize_falls_back_to_presents_under_two_frames() {
+        let one = [FrameTiming { system_s: 5.0, client_frame_interval_ms: 0.5, ..Default::default() }];
+        let (s, _) = summarize(&one, 4.2, Some(303)).unwrap();
+        assert!((s.fps - 303.0 / 4.2).abs() < 0.01, "{}", s.fps);
+        assert_eq!(s.interval_ms.p50, s.interval_ms.p99);
+        assert!((s.interval_ms.p50 - 13.86).abs() < 0.01, "{:?}", s.interval_ms);
+        assert_eq!(s.frames, 1);
+        assert!(summarize(&one, 4.2, None).is_none());
+        assert!(summarize(&one, 4.2, Some(0)).is_none());
     }
 
     #[test]
@@ -620,14 +680,14 @@ mod tests {
 
     #[test]
     fn summarize_empty_is_none() {
-        assert!(summarize(&[], 5.0).is_none());
+        assert!(summarize(&[], 5.0, None).is_none());
     }
 
     #[test]
     fn summarize_drops_non_finite_samples() {
         let at = |system_s| FrameTiming { system_s, client_frame_interval_ms: 10.0, ..Default::default() };
-        assert!(summarize(&[at(f64::NAN)], 5.0).is_none());
-        let s = summarize(&[at(f64::NAN), at(1.0), at(f64::INFINITY), at(2.0)], 5.0).unwrap();
+        assert!(summarize(&[at(f64::NAN)], 5.0, None).is_none());
+        let (s, _) = summarize(&[at(f64::NAN), at(1.0), at(f64::INFINITY), at(2.0)], 5.0, None).unwrap();
         assert_eq!(s.frames, 2);
     }
 

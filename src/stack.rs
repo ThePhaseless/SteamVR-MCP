@@ -1245,12 +1245,26 @@ impl Stack {
                 "reprojected": b.reprojected.saturating_sub(a.reprojected),
             })
         });
+        let presents = counts.as_ref().and_then(|c| c["presents"].as_u64());
         let compositor = match self.read(|vr| Ok((vr.frame_timings()?, vr.nominal_hz()))) {
             Ok((t, hz)) => {
                 if raw {
                     openvr::merge(&mut seen, &t);
                 }
-                openvr::summarize(&t, window_s).map(|c| openvr::CompositorSummary { nominal_hz: hz, throttled: openvr::throttled(c.fps, hz), ..c })
+                match openvr::summarize(&t, window_s, presents) {
+                    Some((c, note)) => {
+                        notes.extend(note);
+                        Some(openvr::CompositorSummary { nominal_hz: hz, throttled: openvr::throttled(c.fps, hz), ..c })
+                    }
+                    None => {
+                        // With presents counted, summarize gives None only when no frame has a finite system_s.
+                        notes.push(match presents {
+                            Some(p) if p > 0 => "compositor: no frame in SteamVR's history has a finite system_s".to_owned(),
+                            _ => "compositor: fewer than 2 frames with a system_s in SteamVR's history, and no presents counted over the window to take the frame rate from".to_owned(),
+                        });
+                        None
+                    }
+                }
             }
             Err(e) => {
                 notes.push(format!("compositor: {e:#}"));
