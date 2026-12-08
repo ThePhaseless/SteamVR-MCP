@@ -97,15 +97,36 @@ pub struct FrameStats {
     pub reprojected: u32,
 }
 
-/// One compositor frame from `GetFrameTimings`.
-#[derive(Clone, Copy, Default)]
+/// One compositor frame from `GetFrameTimings`: Compositor_FrameTiming's scalar fields, named without
+/// the m_n/m_fl prefix (system_s is m_flSystemTimeInSeconds). The *_ms fields from wait_get_poses_called_ms
+/// on are relative to system_s.
+#[derive(Clone, Copy, Default, Serialize)]
 pub struct FrameTiming {
+    pub frame_index: u32,
+    pub num_frame_presents: u32,
+    pub num_mis_presented: u32,
+    pub num_dropped_frames: u32,
+    pub reprojection_flags: u32,
     pub system_s: f64,
-    pub interval_ms: f32,
-    pub gpu_ms: f32,
-    pub dropped: u32,
-    pub mispresented: u32,
-    pub reprojected: bool,
+    pub pre_submit_gpu_ms: f32,
+    pub post_submit_gpu_ms: f32,
+    pub total_render_gpu_ms: f32,
+    pub compositor_render_gpu_ms: f32,
+    pub compositor_render_cpu_ms: f32,
+    pub compositor_idle_cpu_ms: f32,
+    pub client_frame_interval_ms: f32,
+    pub present_call_cpu_ms: f32,
+    pub wait_for_present_cpu_ms: f32,
+    pub submit_frame_ms: f32,
+    pub wait_get_poses_called_ms: f32,
+    pub new_poses_ready_ms: f32,
+    pub new_frame_ready_ms: f32,
+    pub compositor_update_start_ms: f32,
+    pub compositor_update_end_ms: f32,
+    pub compositor_render_start_ms: f32,
+    pub num_vsyncs_ready_for_use: u32,
+    pub num_vsyncs_to_first_view: u32,
+    pub transfer_latency_ms: f32,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -145,23 +166,42 @@ pub fn spread(values: &mut [f32]) -> Spread {
     Spread { p50: rank(50), p95: rank(95), p99: rank(99) }
 }
 
+/// The frames with a finite system_s within window_s of the newest, in their order.
+pub fn in_window(timings: &[FrameTiming], window_s: f64) -> Vec<&FrameTiming> {
+    let finite: Vec<&FrameTiming> = timings.iter().filter(|t| t.system_s.is_finite()).collect();
+    let Some(newest) = finite.iter().map(|t| t.system_s).max_by(f64::total_cmp) else { return Vec::new() };
+    finite.into_iter().filter(|t| t.system_s >= newest - window_s).collect()
+}
+
 /// The frames within `window_s` of the newest, or None when there are none.
 pub fn summarize(timings: &[FrameTiming], window_s: f64) -> Option<CompositorSummary> {
-    let finite: Vec<&FrameTiming> = timings.iter().filter(|t| t.system_s.is_finite()).collect();
-    let newest = finite.iter().map(|t| t.system_s).max_by(f64::total_cmp)?;
-    let kept: Vec<&FrameTiming> = finite.into_iter().filter(|t| t.system_s >= newest - window_s).collect();
-    let mean = kept.iter().map(|t| t.interval_ms).sum::<f32>() / kept.len() as f32;
+    let kept = in_window(timings, window_s);
+    if kept.is_empty() {
+        return None;
+    }
+    let mean = kept.iter().map(|t| t.client_frame_interval_ms).sum::<f32>() / kept.len() as f32;
     Some(CompositorSummary {
         frames: kept.len(),
         fps: 1000.0 / mean,
-        interval_ms: spread(&mut kept.iter().map(|t| t.interval_ms).collect::<Vec<_>>()),
-        gpu_ms: spread(&mut kept.iter().map(|t| t.gpu_ms).collect::<Vec<_>>()),
-        dropped: kept.iter().map(|t| t.dropped).sum(),
-        mispresented: kept.iter().map(|t| t.mispresented).sum(),
-        reprojected: kept.iter().filter(|t| t.reprojected).count(),
+        interval_ms: spread(&mut kept.iter().map(|t| t.client_frame_interval_ms).collect::<Vec<_>>()),
+        gpu_ms: spread(&mut kept.iter().map(|t| t.total_render_gpu_ms).collect::<Vec<_>>()),
+        dropped: kept.iter().map(|t| t.num_dropped_frames).sum(),
+        mispresented: kept.iter().map(|t| t.num_mis_presented).sum(),
+        reprojected: kept.iter().filter(|t| t.reprojection_flags != 0).count(),
         nominal_hz: None,
         throttled: None,
     })
+}
+
+/// Adds one GetFrameTimings read to `seen` by frame_index; a later read wins, as SteamVR still
+/// updates a frame (presents, mispresents) after it first appears.
+pub fn merge(seen: &mut BTreeMap<u32, FrameTiming>, read: &[FrameTiming]) {
+    seen.extend(read.iter().map(|f| (f.frame_index, *f)));
+}
+
+/// Frames skipped in frame_index between consecutive `frames` (those lost between two reads).
+pub fn missing(frames: &[&FrameTiming]) -> u32 {
+    frames.windows(2).map(|w| w[1].frame_index.saturating_sub(w[0].frame_index).saturating_sub(1)).sum()
 }
 
 /// Position and x, y, z, w rotation of an OpenVR row-major 3x4 pose.
@@ -463,12 +503,31 @@ impl OpenVr {
         Ok(frames[..got.min(frames.len())]
             .iter()
             .map(|f| FrameTiming {
+                frame_index: f.m_nFrameIndex,
+                num_frame_presents: f.m_nNumFramePresents,
+                num_mis_presented: f.m_nNumMisPresented,
+                num_dropped_frames: f.m_nNumDroppedFrames,
+                reprojection_flags: f.m_nReprojectionFlags,
                 system_s: f.m_flSystemTimeInSeconds,
-                interval_ms: f.m_flClientFrameIntervalMs,
-                gpu_ms: f.m_flTotalRenderGpuMs,
-                dropped: f.m_nNumDroppedFrames,
-                mispresented: f.m_nNumMisPresented,
-                reprojected: f.m_nReprojectionFlags != 0,
+                pre_submit_gpu_ms: f.m_flPreSubmitGpuMs,
+                post_submit_gpu_ms: f.m_flPostSubmitGpuMs,
+                total_render_gpu_ms: f.m_flTotalRenderGpuMs,
+                compositor_render_gpu_ms: f.m_flCompositorRenderGpuMs,
+                compositor_render_cpu_ms: f.m_flCompositorRenderCpuMs,
+                compositor_idle_cpu_ms: f.m_flCompositorIdleCpuMs,
+                client_frame_interval_ms: f.m_flClientFrameIntervalMs,
+                present_call_cpu_ms: f.m_flPresentCallCpuMs,
+                wait_for_present_cpu_ms: f.m_flWaitForPresentCpuMs,
+                submit_frame_ms: f.m_flSubmitFrameMs,
+                wait_get_poses_called_ms: f.m_flWaitGetPosesCalledMs,
+                new_poses_ready_ms: f.m_flNewPosesReadyMs,
+                new_frame_ready_ms: f.m_flNewFrameReadyMs,
+                compositor_update_start_ms: f.m_flCompositorUpdateStartMs,
+                compositor_update_end_ms: f.m_flCompositorUpdateEndMs,
+                compositor_render_start_ms: f.m_flCompositorRenderStartMs,
+                num_vsyncs_ready_for_use: f.m_nNumVSyncsReadyForUse,
+                num_vsyncs_to_first_view: f.m_nNumVSyncsToFirstView,
+                transfer_latency_ms: f.m_flTransferLatencyMs,
             })
             .collect())
     }
@@ -538,10 +597,10 @@ mod tests {
         let timings: Vec<FrameTiming> = (0..900)
             .map(|i| FrameTiming {
                 system_s: i as f64 / 90.0,
-                interval_ms: 11.1,
-                gpu_ms: 5.0,
-                dropped: u32::from(i % 10 == 0),
-                reprojected: i % 10 == 0,
+                client_frame_interval_ms: 11.1,
+                total_render_gpu_ms: 5.0,
+                num_dropped_frames: u32::from(i % 10 == 0),
+                reprojection_flags: u32::from(i % 10 == 0),
                 ..Default::default()
             })
             .collect();
@@ -566,10 +625,30 @@ mod tests {
 
     #[test]
     fn summarize_drops_non_finite_samples() {
-        let at = |system_s| FrameTiming { system_s, interval_ms: 10.0, ..Default::default() };
+        let at = |system_s| FrameTiming { system_s, client_frame_interval_ms: 10.0, ..Default::default() };
         assert!(summarize(&[at(f64::NAN)], 5.0).is_none());
         let s = summarize(&[at(f64::NAN), at(1.0), at(f64::INFINITY), at(2.0)], 5.0).unwrap();
         assert_eq!(s.frames, 2);
+    }
+
+    #[test]
+    fn merged_reads_keep_the_latest_and_count_gaps() {
+        let at = |frame_index, system_s, num_frame_presents| FrameTiming { frame_index, system_s, num_frame_presents, ..Default::default() };
+        let mut seen = BTreeMap::new();
+        merge(&mut seen, &[at(1, 1.0, 0), at(2, 1.1, 0), at(3, 1.2, 1)]);
+        merge(&mut seen, &[at(3, 1.2, 2), at(4, 1.3, 0), at(6, 1.5, 0), at(7, 1.6, 0)]);
+        assert_eq!(seen.keys().copied().collect::<Vec<_>>(), [1, 2, 3, 4, 6, 7]);
+        assert_eq!(seen[&3].num_frame_presents, 2, "the later read wins");
+        let all: Vec<FrameTiming> = seen.into_values().collect();
+        let kept = in_window(&all, 0.45);
+        assert_eq!(kept.iter().map(|f| f.frame_index).collect::<Vec<_>>(), [3, 4, 6, 7]);
+        assert_eq!(missing(&kept), 1);
+        assert_eq!(missing(&[&at(9, 1.0, 0), &at(2, 1.1, 0)]), 0, "an index that goes back counts no gap");
+    }
+
+    #[test]
+    fn in_window_of_nothing_is_empty() {
+        assert!(in_window(&[], 1.0).is_empty());
     }
 
     #[test]

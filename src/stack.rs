@@ -478,6 +478,9 @@ const LOGS_KEPT: usize = 1000;
 const LOG_DRAIN: Duration = Duration::from_secs(2);
 /// ALVR statistics summaries kept: ALVR sends one every 500 ms, so two of get_frame_timing's longest (60 s) windows.
 const STATS_KEPT: usize = 240;
+/// How often get_frame_timing's raw mode reads SteamVR's frame history: it returns about the newest 128
+/// frames, so 0.25 s keeps up with a compositor up to about 500 fps.
+const RAW_POLL: Duration = Duration::from_millis(250);
 
 fn level_name(severity: LogSeverity) -> String {
     format!("{severity:?}").to_lowercase()
@@ -1211,9 +1214,10 @@ impl Stack {
 
     /// Waits `window_s` (default 5, 0.5 to 60), then reports the compositor's frames in it, the
     /// cumulative-counter deltas and the mean of ALVR's statistics. A part that failed is null, with
-    /// its error in `notes`.
+    /// its error in `notes`. With `raw`, it also reads the frame history every RAW_POLL during the window
+    /// and writes each frame within the window to a JSON Lines file.
     // shortcut: at most TIMINGS_MAX frames of SteamVR's history, raise if longer windows need full coverage
-    pub fn frame_timing(&self, window_s: Option<f64>) -> Result<Value> {
+    pub fn frame_timing(&self, window_s: Option<f64>, raw: bool) -> Result<Value> {
         let window_s = window_s.unwrap_or(5.0);
         if !(0.5..=60.0).contains(&window_s) {
             bail!("window_s must be from 0.5 to 60, got {window_s}");
@@ -1221,7 +1225,17 @@ impl Stack {
         let mut notes = Vec::new();
         let start = Instant::now();
         let s0 = self.frame_stats().map_err(|e| notes.push(format!("counts: {e:#}")));
-        std::thread::sleep(Duration::from_secs_f64(window_s).saturating_sub(start.elapsed()));
+        let window = Duration::from_secs_f64(window_s);
+        let mut seen = BTreeMap::new();
+        let mut poll_error = None;
+        while raw && start.elapsed() + RAW_POLL < window {
+            match self.read(|vr| vr.frame_timings()) {
+                Ok(t) => openvr::merge(&mut seen, &t),
+                Err(e) => poll_error = Some(e),
+            }
+            std::thread::sleep(RAW_POLL);
+        }
+        std::thread::sleep(window.saturating_sub(start.elapsed()));
         let summaries = self.stats_since(start);
         let s1 = self.frame_stats().map_err(|e| notes.push(format!("counts: {e:#}")));
         let counts = s0.ok().zip(s1.ok()).map(|(a, b)| {
@@ -1232,7 +1246,12 @@ impl Stack {
             })
         });
         let compositor = match self.read(|vr| Ok((vr.frame_timings()?, vr.nominal_hz()))) {
-            Ok((t, hz)) => openvr::summarize(&t, window_s).map(|c| openvr::CompositorSummary { nominal_hz: hz, throttled: openvr::throttled(c.fps, hz), ..c }),
+            Ok((t, hz)) => {
+                if raw {
+                    openvr::merge(&mut seen, &t);
+                }
+                openvr::summarize(&t, window_s).map(|c| openvr::CompositorSummary { nominal_hz: hz, throttled: openvr::throttled(c.fps, hz), ..c })
+            }
             Err(e) => {
                 notes.push(format!("compositor: {e:#}"));
                 None
@@ -1242,8 +1261,48 @@ impl Stack {
         if alvr.is_none() {
             notes.push("alvr: no statistics summary arrived, the headset may not be streaming or the MCP's ALVR events stream is down".to_owned());
         }
+        let raw_report = raw.then(|| {
+            if let Some(e) = poll_error {
+                notes.push(format!("raw: a read during the window failed, frames from it may be missing (see missing): {e:#}"));
+            }
+            match self.write_raw_frames(seen, window_s) {
+                Ok(Some(r)) => Some(r),
+                Ok(None) => {
+                    notes.push("raw: no frame timings were read".to_owned());
+                    None
+                }
+                Err(e) => {
+                    notes.push(format!("raw: {e:#}"));
+                    None
+                }
+            }
+        });
         let t_s = clock::now_s();
-        Ok(serde_json::json!({ "window_s": window_s, "t_s": t_s, "at": clock::at(t_s), "compositor": compositor, "counts": counts, "alvr": alvr, "notes": notes }))
+        let mut out = serde_json::json!({ "window_s": window_s, "t_s": t_s, "at": clock::at(t_s), "compositor": compositor, "counts": counts, "alvr": alvr, "notes": notes });
+        if let Some(r) = raw_report {
+            out["raw"] = r.unwrap_or(Value::Null);
+        }
+        Ok(out)
+    }
+
+    /// Writes the frames of `seen` within `window_s` of the newest to a JSON Lines file in the private
+    /// runtime dir, oldest first; None when there are none.
+    // shortcut: raw files accumulate until logout (tmpfs), like record_audio's, prune when a test writes many
+    fn write_raw_frames(&self, seen: BTreeMap<u32, openvr::FrameTiming>, window_s: f64) -> Result<Option<Value>> {
+        let all: Vec<openvr::FrameTiming> = seen.into_values().collect();
+        let kept = openvr::in_window(&all, window_s);
+        let (Some(first), Some(last)) = (kept.first(), kept.last()) else { return Ok(None) };
+        let dir = self.paths().runtime_dir.join("frame_timing");
+        steamvr::private_dir(&self.paths().runtime_dir)?;
+        steamvr::private_dir(&dir)?;
+        let path = dir.join(format!("{}.jsonl", unique_stem(SystemTime::now(), std::process::id())));
+        let mut text = String::new();
+        for f in &kept {
+            text += &serde_json::to_string(f)?;
+            text.push('\n');
+        }
+        std::fs::write(&path, text).with_context(|| path.display().to_string())?;
+        Ok(Some(serde_json::json!({ "path": path, "frames": kept.len(), "missing": openvr::missing(&kept), "span_s": last.system_s - first.system_s })))
     }
 
     /// Runs `f` on the OpenVR reader, which connects on first use and again when vrserver's pid
@@ -2473,8 +2532,26 @@ mod tests {
     #[test]
     fn frame_timing_rejects_bad_window() {
         for w in [0.1, 61.0] {
-            assert!(test_stack().frame_timing(Some(w)).unwrap_err().to_string().contains("window_s"), "{w}");
+            assert!(test_stack().frame_timing(Some(w), false).unwrap_err().to_string().contains("window_s"), "{w}");
         }
+    }
+
+    #[test]
+    fn raw_frames_go_to_a_jsonl_file() {
+        let dir = std::env::temp_dir().join(format!("SteamVR-MCP-raw-frames-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let stack = Stack::for_tests(dir.clone());
+        assert!(stack.write_raw_frames(BTreeMap::new(), 1.0).unwrap().is_none());
+        let at = |frame_index, system_s| openvr::FrameTiming { frame_index, system_s, ..Default::default() };
+        let mut seen = BTreeMap::new();
+        openvr::merge(&mut seen, &[at(1, 0.0), at(2, 1.0), at(3, 1.1), at(5, 1.3)]);
+        let raw = stack.write_raw_frames(seen, 0.5).unwrap().unwrap();
+        assert_eq!((raw["frames"].as_u64(), raw["missing"].as_u64()), (Some(3), Some(1)));
+        assert!((raw["span_s"].as_f64().unwrap() - 0.3).abs() < 1e-9);
+        let text = std::fs::read_to_string(raw["path"].as_str().unwrap()).unwrap();
+        let indices: Vec<u64> = text.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["frame_index"].as_u64().unwrap()).collect();
+        assert_eq!(indices, [2, 3, 5]);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
