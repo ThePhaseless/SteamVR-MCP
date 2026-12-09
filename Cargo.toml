@@ -39,7 +39,7 @@ pipewire = { version = "0.9", features = ["v0_3_49"] } # same as alvr_audio, who
 
 [dev-dependencies]
 # xr_probe example only
-openxr = "=0.22.0"
+openxr = "=0.23.0"
 ash = { version = "=0.38.0", default-features = false, features = ["loaded"] }
 
 [build-dependencies]
