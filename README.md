@@ -2,7 +2,7 @@
 
 An MCP server that gives an AI agent a virtual SteamVR headset, so it can test VR apps on Linux with nobody wearing one.
 
-The server joins a stock ALVR 21 streamer as a headset client over loopback. SteamVR then sees a headset with two Valve Index controllers and optional hand tracking. The agent can start and stop SteamVR, launch a VR game, move the head and hands, press buttons, and then check what happened: screenshots of what the headset receives, SteamVR's tracked poses and skeletons, haptic pulses, frame timing, audio levels and log lines. Input enters SteamVR at the driver level, so OpenXR and OpenVR games both work. ALVR is not patched and no OpenXR layer is installed.
+The server joins a stock ALVR 21 streamer as a headset client over loopback. SteamVR then sees a headset with two Valve Index controllers (or Steam Frame controllers) and optional hand tracking. The agent can start and stop SteamVR, launch a VR game, move the head and hands, press buttons, and then check what happened: screenshots of what the headset receives, SteamVR's tracked poses and skeletons, haptic pulses, frame timing, audio levels and log lines. Input enters SteamVR at the driver level, so OpenXR and OpenVR games both work. ALVR is not patched and no OpenXR layer is installed.
 
 ## Requirements
 
@@ -137,7 +137,7 @@ The MCP never edits your desktop launchers or a game's launch options.
 "session_settings.video.preferred_fps" = 90.0
 ```
 
-The built-in defaults the MCP applies first: H.264 Baseline, foveated encoding off, transcoding and emulated view resolution scale 1.0, 72 fps, game audio and microphone streaming off, `Stage` recentering, tracked Index controllers with hand skeletons and gesture input, a manual button mapping that passes every Index input through, client discovery off and the remote dashboard off. They set no keyframe or IDR interval, so ALVR's own encoder defaults apply. `set_alvr_settings` changes last until the next `vr_start`, which applies the defaults and `alvr_settings` again.
+The built-in defaults the MCP applies first: H.264 Baseline, foveated encoding off, transcoding and emulated view resolution scale 1.0, 72 fps, game audio and microphone streaming off, `Stage` recentering, tracked Index controllers with hand skeletons and gesture input, a manual button mapping that passes every Index input through, no extra OpenVR properties on the controllers, client discovery off and the remote dashboard off. They set no keyframe or IDR interval, so ALVR's own encoder defaults apply. `set_alvr_settings` changes last until the next `vr_start`, which applies the defaults and `alvr_settings` again.
 
 `alvr_settings` in config.toml is not filtered the way `set_alvr_settings` is, so it can turn client discovery or the remote dashboard back on and change the connection settings. Leave those alone unless you mean to expose ALVR on the network.
 
@@ -157,6 +157,7 @@ Coordinates are SteamVR standing space: +Y up, -Z forward. Arguments use meters,
 | `vr_restore` | Put back the SteamVR and ALVR setup from before the first `vr_start`, and report whether all of it is back. |
 | `set_alvr_settings` | Set ALVR session values by path in a `vr_start` session, restarting SteamVR when ALVR needs it. |
 | `set_hand_tracking_flavour` | Bare hands as the Index controller (`index`) or as separate skeletal hand trackers (`skeletal_tracker`). |
+| `set_controller_type` | Valve Index controllers (`index`, the default) or Steam Frame controllers (`steam_frame`). Restarts SteamVR. See [Steam Frame controllers](#steam-frame-controllers). |
 
 ### Apps
 
@@ -186,13 +187,13 @@ Coordinates are SteamVR standing space: +Y up, -Z forward. Arguments use meters,
 | `move_controller` | Move a controller relative to its pose. |
 | `animate_controller` | Move a controller through waypoints over time. |
 | `set_controller_state` | Connect or disconnect a controller. |
-| `press_button` | Press and hold an Index button. |
+| `press_button` | Press and hold a button. |
 | `release_button` | Release a button. |
 | `touch_button` | Touch or untouch a capacitive sensor. |
 | `set_trigger` | Set the trigger value. |
-| `set_grip` | Set the grip value and force. |
+| `set_grip` | Set the grip value and, on Index controllers, its force. |
 | `set_thumbstick` | Set the thumbstick position, click and touch. |
-| `set_trackpad` | Set the trackpad position, force and touch. |
+| `set_trackpad` | Set the Index trackpad position, force and touch. |
 
 ### Hands
 
@@ -222,7 +223,7 @@ Each tool's full description, with every argument and limit, is in its MCP schem
 
 ### Behavior notes
 
-- `vr_start`, `vr_stop`, `set_alvr_settings`, `set_hand_tracking_flavour`, `launch_app`, `run_sequence` and `wait_for_log` return only when they finish, which can take minutes.
+- `vr_start`, `vr_stop`, `set_alvr_settings`, `set_hand_tracking_flavour`, `set_controller_type`, `launch_app`, `run_sequence` and `wait_for_log` return only when they finish, which can take minutes.
 - Waits end with an error that says why: `failed: <signal>` for a known failure, such as vrserver exiting, or `deadline N s`. `wait_for_log` answers `result: "match"`, `"fail"` or `"timeout"`, and fails with `failed: app exited` once the game it watched is gone. Before it fails it reads the game's log files to their end, an unfinished last line included. That read lasts until the files stop growing, at most 2 s, so it can run past `timeout_s`.
 - Times come in two forms. `t_s` is wall-clock seconds since the MCP started, and `at` is the same instant in UTC (RFC 3339). `vr_status` reports `now_t_s`, `now_at` and `t0_at`, so lines from different tools can be put in order. `t_s` follows the system clock, so it matches `at` and SteamVR's log times, and it jumps if the clock is stepped (a suspend, an NTP correction). Do not compute durations across such a step. After a backward step, call `get_haptics` without `since_s`, and expect `get_logs` with a `limit` to drop some newer lines.
 - A `headset` screenshot waits for about 18 frames after a fresh keyframe, so the image is sharper and a pose set just before it has usually reached the game. That makes it slower than the keyframe alone, and a slow game can still show the old aim. If the stream stalls or a frame fails to decode (a lost frame usually does), it returns an earlier frame, at worst the keyframe. Corrupt data that still decodes is not detected.
@@ -242,9 +243,29 @@ Each tool's full description, with every argument and limit, is in its MCP schem
 - The MCP talks only to the ALVR that this user's vrserver hosts. Any other listener on ALVR's port gets `not ours: the ALVR on port N does not belong to this user's SteamVR`. Responses are capped at 8 MiB, and a request ALVR leaves unanswered fails with its method and route, for example `GET /api/version: ALVR accepted the connection but did not answer within 10 s`.
 - An OpenVR call that never returns (a wedged vrserver) stays counted. Until it returns, OpenVR reads and `launch_app` fail at once, and `vr_status` warns `OpenVR client wedged (an OpenVR call never returned); restart the MCP`.
 - `record_audio` and `audio_level` hear the whole default output, other apps included. WAV files, and `get_frame_timing`'s raw files, stay in the MCP's private runtime dir until logout.
-- Eye gaze goes through a small OpenVR driver of the MCP's own, `mcp_eyegaze`, which attaches an eye tracking component to ALVR's headset; stock ALVR 21 publishes none. From each stream start SteamVR advertises eye gaze support to games, with the gaze invalid until `set_eye_gaze`, like an eye-tracked headset before calibration. About 1 s after the stream stops, the gaze goes inactive.
+- Eye gaze goes through a small OpenVR driver of the MCP's own, `mcp_eyegaze`, which attaches an eye tracking component to ALVR's headset; stock ALVR 21 publishes none. The same driver carries the buttons of [Steam Frame controllers](#steam-frame-controllers). From each stream start SteamVR advertises eye gaze support to games, with the gaze invalid until `set_eye_gaze`, like an eye-tracked headset before calibration. About 1 s after the stream stops, the gaze goes inactive.
 - SteamVR loads the eye gaze driver only when it starts with the driver registered, as after a cold `vr_start`. An adopted SteamVR without it ignores `set_eye_gaze` until `vr_stop` and `vr_start`; `vr_start` notes this, and the hmd's `supports_eye_gaze` stays false.
 - The eye gaze driver stays inert unless `forcedDriver` is `alvr_server`, so a registration left behind does nothing for another headset. Its lines in vrserver's log (`get_logs` with `source: "vrserver"`) start with `mcp_eyegaze:`.
+
+### Steam Frame controllers
+
+After `vr_start`, `set_controller_type` with `steam_frame` swaps the two Index controllers for Steam Frame ones and restarts SteamVR. Call it before `launch_app`. It lasts until `set_controller_type` with `index` or the next `vr_start` that begins a session. Either call puts bare hands back to the `index` flavour. `index` sets the same controllers as `vr_start`, with the controller settings of your `alvr_settings`.
+
+OpenXR apps that bind `XR_VALVE_frame_controller_interaction` then get `/interaction_profiles/valve/frame_controller_valve`, and OpenVR apps see the controller type `frame_controller`. Apps that know neither get SteamVR's own remapping. The controllers use the input profile, bindings and render models SteamVR ships in `drivers/frame_controller`.
+
+| Hand | `press_button` and `touch_button` take |
+| --- | --- |
+| Both | `system`, `trigger`, `grip`, `thumbstick`, `bumper` |
+| Left | `view`, `dpad_up`, `dpad_down`, `dpad_left`, `dpad_right` |
+| Right | `a`, `b`, `x`, `y`, `menu` |
+
+`set_trigger`, `set_grip` and `set_thumbstick` work as on the Index; the grip has click and touch and no force. A button the controller lacks is refused.
+
+ALVR has no Steam Frame emulation and no component for view, menu, x, y, the D-pad and the bumpers. The MCP uses ALVR's `Custom` controller emulation for the rest and adds those buttons, with the right hand's render model and poses, through its own driver (`mcp_eyegaze`). That driver logs `Steam Frame left controller attached, input err 0, pose err 0`, and the same for `right`, in vrserver's log. `set_hand_tracking_flavour` with `skeletal_tracker` is refused while Steam Frame controllers are on, because ALVR would turn the hand trackers into Steam Frame controllers too.
+
+`vr_stop` writes the Index controllers back into ALVR's session file. After a crash, the next `vr_start` does that.
+
+The headset itself does not become a Steam Frame, and foveated rendering cannot be tested here. SteamVR 2.19.7's 64-bit Linux `vrclient.so` holds code for `XR_FB_foveation` and `XR_META_foveation_eye_tracked`, but the list of extensions it offers to apps is built in and has no entry for them.
 
 ### Session watcher
 

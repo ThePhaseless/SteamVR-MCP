@@ -1,14 +1,16 @@
-//! xr_probe: a native OpenXR app that binds every Valve Index input and prints what it reads.
+//! xr_probe: a native OpenXR app that binds every Valve Index and Steam Frame input and prints what it reads.
 //!
 //! Adapted from the openxrs 0.22 example `examples/vulkan.rs` (and its two shaders in
 //! `examples/xr_probe/`: the GLSL sources and openxrs's compiled `.spv`, unchanged), by Benjamin Saunders and the openxrs contributors, MIT OR Apache-2.0
 //! (https://github.com/Ralith/openxrs). Changes: Index profile actions for both hands instead of
-//! the pose printout, one JSON line per 100 ms on stdout, a haptic pulse on each A press, exit on
+//! the pose printout, one JSON line per 100 ms on stdout, a haptic pulse on each A (left Steam Frame: D-pad down) press, exit on
 //! SIGTERM/SIGINT or after `--seconds N`, no ctrlc or Android code.
 //!
 //! Each stdout line: `{"state": "FOCUSED", "left": {...}, "right": {...}, "gaze": {...}}`, hand keys
 //! named after the input paths with `/` as `_` (`a_click`, `trigger_value`, `thumbstick` as
-//! `[x, y]`, ...). `gaze` is the XR_EXT_eye_gaze_interaction pose in VIEW space (`supported`,
+//! `[x, y]`, ...), plus `profile` (the interaction profile SteamVR picked) and `aim` and `grip` (the
+//! pose's position in STAGE space, null while invalid). Steam Frame inputs are bound when the runtime
+//! lists XR_VALVE_frame_controller_interaction. `gaze` is the XR_EXT_eye_gaze_interaction pose in VIEW space (`supported`,
 //! `active`, `valid`, `tracked`, `position`, `orientation` as `[x, y, z, w]`, `dir` as its -Z
 //! axis), or null when the runtime does not list the extension.
 //! Everything else goes to stderr. The Vulkan device is the one the runtime asks for
@@ -33,7 +35,7 @@ extern "C" fn stop(_: libc::c_int) {
 }
 
 /// Index input paths under /user/hand/<hand>/input/, by action type.
-const BOOLS: [&str; 11] = [
+const BOOLS: [&str; 31] = [
     "a/click",
     "a/touch",
     "b/click",
@@ -45,9 +47,45 @@ const BOOLS: [&str; 11] = [
     "thumbstick/click",
     "thumbstick/touch",
     "trackpad/touch",
+    // the rest is Steam Frame only
+    "squeeze/click",
+    "squeeze/touch",
+    "bumper/click",
+    "bumper/touch",
+    "view/click",
+    "view/touch",
+    "dpad_up/click",
+    "dpad_up/touch",
+    "dpad_down/click",
+    "dpad_down/touch",
+    "dpad_left/click",
+    "dpad_left/touch",
+    "dpad_right/click",
+    "dpad_right/touch",
+    "menu/click",
+    "menu/touch",
+    "x/click",
+    "x/touch",
+    "y/click",
+    "y/touch",
 ];
 const FLOATS: [&str; 4] = ["trigger/value", "squeeze/value", "squeeze/force", "trackpad/force"];
 const VECTORS: [&str; 2] = ["thumbstick", "trackpad"];
+const FRAME_EXTENSION: &[u8] = b"XR_VALVE_frame_controller_interaction\0";
+
+/// Whether `hand`'s Index or Steam Frame (`frame`) controller has `input`.
+fn has(frame: bool, hand: &str, input: &str) -> bool {
+    let button = input.split('/').next().unwrap();
+    match button {
+        "trigger" | "thumbstick" | "system" => true,
+        "squeeze" => input == "squeeze/value" || frame == (input != "squeeze/force"),
+        "a" | "b" => !frame || hand == "right",
+        "trackpad" => !frame,
+        "bumper" => frame,
+        "menu" | "x" | "y" => frame && hand == "right",
+        _ => frame && hand == "left",
+    }
+}
 
 pub fn main() {
     // SAFETY: the handler only stores to an atomic
@@ -84,6 +122,11 @@ pub fn main() {
     enabled_extensions.khr_vulkan_enable2 = true;
     // XR_EXT_eye_gaze_interaction when the runtime lists it; the gaze key is null otherwise
     enabled_extensions.ext_eye_gaze_interaction = available_extensions.ext_eye_gaze_interaction;
+    let frame_ext = available_extensions.other.iter().any(|e| e.strip_suffix(b"\0").unwrap_or(e) == FRAME_EXTENSION.strip_suffix(b"\0").unwrap());
+    if frame_ext {
+        enabled_extensions.other.push(FRAME_EXTENSION.to_vec());
+    }
+    eprintln!("XR_VALVE_frame_controller_interaction: listed {frame_ext}");
     let xr_instance = entry
         .create_instance(
             &xr::ApplicationInfo {
@@ -386,9 +429,9 @@ pub fn main() {
             )
             .unwrap();
 
-        // Index profile actions, one per input, with both hands as subaction paths
+        // Index and Steam Frame profile actions, one per input, with both hands as subaction paths
         let action_set = xr_instance
-            .create_action_set("input", "Index inputs", 0)
+            .create_action_set("input", "Controller inputs", 0)
             .unwrap();
         let path = |p: &str| xr_instance.string_to_path(p).unwrap();
         let hands = [path("/user/hand/left"), path("/user/hand/right")];
@@ -400,20 +443,28 @@ pub fn main() {
         let haptic = action_set
             .create_action::<xr::Haptic>("haptic", "haptic", &hands)
             .unwrap();
-        let mut bindings = vec![];
-        for hand in ["left", "right"] {
-            let input = |p: &str| path(&format!("/user/hand/{hand}/input/{p}"));
-            bindings.extend(BOOLS.iter().zip(&bools).map(|(p, a)| xr::Binding::new(a, input(p))));
-            bindings.extend(FLOATS.iter().zip(&floats).map(|(p, a)| xr::Binding::new(a, input(p))));
-            bindings.extend(VECTORS.iter().zip(&vectors).map(|(p, a)| xr::Binding::new(a, input(p))));
-            bindings.push(xr::Binding::new(&haptic, path(&format!("/user/hand/{hand}/output/haptic"))));
+        let poses = ["aim", "grip"].map(|p| (p, action_set.create_action::<xr::Posef>(p, p, &hands).unwrap()));
+        for (frame, profile) in [(false, "index_controller"), (true, "frame_controller_valve")] {
+            if frame && !frame_ext {
+                continue;
+            }
+            let mut bindings = vec![];
+            for hand in ["left", "right"] {
+                let input = |p: &str| path(&format!("/user/hand/{hand}/input/{p}"));
+                let bound = |p: &&str| has(frame, hand, p);
+                bindings.extend(BOOLS.iter().zip(&bools).filter(|(p, _)| bound(p)).map(|(p, a)| xr::Binding::new(a, input(p))));
+                bindings.extend(FLOATS.iter().zip(&floats).filter(|(p, _)| bound(p)).map(|(p, a)| xr::Binding::new(a, input(p))));
+                bindings.extend(VECTORS.iter().zip(&vectors).filter(|(p, _)| bound(p)).map(|(p, a)| xr::Binding::new(a, input(p))));
+                bindings.extend(poses.iter().map(|(p, a)| xr::Binding::new(a, input(&format!("{p}/pose")))));
+                bindings.push(xr::Binding::new(&haptic, path(&format!("/user/hand/{hand}/output/haptic"))));
+            }
+            let suggested = xr_instance.suggest_interaction_profile_bindings(path(&format!("/interaction_profiles/valve/{profile}")), &bindings);
+            // a runtime that refuses a Steam Frame path must not cost the Index its probe
+            match suggested {
+                Err(e) if frame => eprintln!("{profile} bindings refused: {e}"),
+                r => r.unwrap(),
+            }
         }
-        xr_instance
-            .suggest_interaction_profile_bindings(
-                path("/interaction_profiles/valve/index_controller"),
-                &bindings,
-            )
-            .unwrap();
         let gaze = eye_ext.then(|| {
             let action = action_set
                 .create_action::<xr::Posef>("eye_gaze", "Eye gaze", &[])
@@ -439,6 +490,7 @@ pub fn main() {
         let view = session
             .create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)
             .unwrap();
+        let pose_spaces = hands.map(|h| poses.each_ref().map(|(p, a)| (*p, a.create_space(&session, h, xr::Posef::IDENTITY).unwrap())));
         let gaze_space = gaze
             .as_ref()
             .map(|a| a.create_space(&session, xr::Path::NULL, xr::Posef::IDENTITY).unwrap());
@@ -698,10 +750,21 @@ pub fn main() {
 
             session.sync_actions(&[(&action_set).into()]).unwrap();
 
-            let hand_json = |hand| {
+            let hand_json = |i: usize| {
+                let hand = hands[i];
                 let mut m = serde_json::Map::new();
-                let active = bools[0].state(&session, hand).unwrap().is_active;
+                // the trigger: every controller has one, on both hands
+                let active = floats[0].state(&session, hand).unwrap().is_active;
                 m.insert("active".into(), active.into());
+                let profile = session.current_interaction_profile(hand).unwrap();
+                let profile = (profile != xr::Path::NULL).then(|| xr_instance.path_to_string(profile).unwrap());
+                m.insert("profile".into(), profile.into());
+                for (p, space) in &pose_spaces[i] {
+                    let loc = space.locate(&stage, xr_frame_state.predicted_display_time).unwrap();
+                    let valid = loc.location_flags.contains(xr::SpaceLocationFlags::POSITION_VALID);
+                    let at = loc.pose.position;
+                    m.insert((*p).into(), if valid { serde_json::json!([at.x, at.y, at.z]) } else { serde_json::Value::Null });
+                }
                 for (p, a) in BOOLS.iter().zip(&bools) {
                     m.insert(name(p), a.state(&session, hand).unwrap().current_state.into());
                 }
@@ -715,7 +778,9 @@ pub fn main() {
                 serde_json::Value::Object(m)
             };
             for (i, &hand) in hands.iter().enumerate() {
-                let down = bools[0].state(&session, hand).unwrap().current_state;
+                let down = ["a/click", "dpad_down/click"]
+                    .iter()
+                    .any(|b| bools[BOOLS.iter().position(|p| p == b).unwrap()].state(&session, hand).unwrap().current_state);
                 if down && !a_was_down[i] {
                     let pulse = xr::HapticVibration::new()
                         .duration(xr::Duration::from_nanos(100_000_000))
@@ -753,8 +818,8 @@ pub fn main() {
                 };
                 let line = serde_json::json!({
                     "state": format!("{state:?}"),
-                    "left": hand_json(hands[0]),
-                    "right": hand_json(hands[1]),
+                    "left": hand_json(0),
+                    "right": hand_json(1),
                     "gaze": gaze_json,
                 });
                 println!("{line}");

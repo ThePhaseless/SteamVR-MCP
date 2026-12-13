@@ -11,7 +11,8 @@ use std::{
 use steamvr_mcp::{
     config::{Config, Paths},
     eye_gaze,
-    setup::{prepare, refresh_stale_snapshot, restore, session_values, snapshot},
+    rig::ControllerType,
+    setup::{controller_values, prepare, refresh_stale_snapshot, restore, session_values, snapshot, store_index_controllers},
 };
 
 // The tests set XDG_CONFIG_HOME, which is process-wide.
@@ -665,5 +666,24 @@ fn restore_goes_on_past_a_torn_openvrpaths() {
     let openvr: Value = serde_json::from_str(&fs::read_to_string(&vrpath).unwrap()).unwrap();
     assert_eq!(openvr["external_drivers"], json!([f.root.join("alvr20/lib64/alvr")]));
     assert!(!f.paths.restore_file().exists());
+    fs::remove_dir_all(&f.root).ok();
+}
+
+#[test]
+fn index_controllers_replace_steam_frame_ones_in_the_session() {
+    let f = fixture("framecontrollers", |v20| json!([v20]));
+    let controllers = || {
+        let session: Value = serde_json::from_str(&fs::read_to_string(f.paths.session_file().unwrap()).unwrap()).unwrap();
+        let c = &session["session_settings"]["headset"]["controllers"]["content"];
+        [&c["emulation_mode"]["variant"], &c["extra_openvr_props"], &c["button_mappings"]].map(Value::clone)
+    };
+    prep(&f.paths);
+    let index = controllers();
+    let alvr_settings = controller_values(ControllerType::SteamFrame).into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+    prepare(&f.paths, &session_values(&Config { alvr_settings, ..Default::default() }).unwrap(), HOST).unwrap();
+    let frame = controllers();
+    assert_eq!((&frame[0], frame[1]["content"].as_array().unwrap().len()), (&json!("Custom"), 5));
+    store_index_controllers(&f.paths).unwrap();
+    assert_eq!(controllers(), index);
     fs::remove_dir_all(&f.root).ok();
 }

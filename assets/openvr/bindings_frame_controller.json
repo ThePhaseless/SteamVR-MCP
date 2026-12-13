@@ -1,0 +1,13 @@
+{
+  "controller_type": "frame_controller",
+  "name": "SteamVR-MCP skeletons",
+  "description": "Hand skeletons for the SteamVR-MCP tracked-state reader",
+  "bindings": {
+    "/actions/main": {
+      "skeleton": [
+        { "output": "/actions/main/in/skeleton_left", "path": "/user/hand/left/input/skeleton/left" },
+        { "output": "/actions/main/in/skeleton_right", "path": "/user/hand/right/input/skeleton/right" }
+      ]
+    }
+  }
+}
