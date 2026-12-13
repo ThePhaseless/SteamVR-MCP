@@ -1,7 +1,10 @@
 //! The virtual body: head and controller poses, moves and animations, sampled by the headset's
 //! tracking thread. Poses are SteamVR standing space (the default session recenters in Stage).
 
-use crate::hand::{self, Curls, Gesture};
+use crate::{
+    eye_gaze,
+    hand::{self, Curls, Gesture},
+};
 use alvr_common::{
     DeviceMotion, HAND_LEFT_ID, HAND_RIGHT_ID, HEAD_ID, Pose,
     parking_lot::Mutex,
@@ -195,7 +198,21 @@ pub struct HandGestureArgs {
     pub curls: Option<Curls>,
 }
 
-/// A Valve Index control. "grip" is the squeeze sensor.
+/// The controllers the headset holds, as SteamVR and the apps see them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(crate = "rmcp::schemars")]
+pub enum ControllerType {
+    /// Valve Index controllers, what every vr_start sets up.
+    #[default]
+    Index,
+    /// Steam Frame controllers: left view, D-pad and bumper, right a, b, x, y, menu and bumper.
+    SteamFrame,
+}
+
+/// A controller button or sensor. "grip" is the squeeze sensor. Index controllers have a, b, system, trigger, grip,
+/// thumbstick and trackpad. Steam Frame controllers have system, trigger, grip, thumbstick and bumper, plus view and
+/// dpad_* on the left and a, b, x, y and menu on the right.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(crate = "rmcp::schemars")]
@@ -207,9 +224,34 @@ pub enum Button {
     Grip,
     Thumbstick,
     Trackpad,
+    X,
+    Y,
+    Menu,
+    View,
+    DpadUp,
+    DpadDown,
+    DpadLeft,
+    DpadRight,
+    Bumper,
 }
 
 impl Button {
+    /// Err when the `t` controller in `hand` has no such control.
+    fn check(self, t: ControllerType, hand: Hand) -> Result<(), String> {
+        use Button::*;
+        let frame = t == ControllerType::SteamFrame;
+        let has = match self {
+            System | Trigger | Grip | Thumbstick => true,
+            A | B => !frame || hand == Hand::Right,
+            Trackpad => !frame,
+            X | Y | Menu => frame && hand == Hand::Right,
+            View | DpadUp | DpadDown | DpadLeft | DpadRight => frame && hand == Hand::Left,
+            Bumper => frame,
+        };
+        let name = if frame { "Steam Frame" } else { "Valve Index" };
+        has.then_some(()).ok_or_else(|| format!("the {} {name} controller has no {self:?} (set_controller_type picks the controllers)", hand.name()))
+    }
+
     /// The OpenXR path component; the grip is ALVR's "squeeze".
     fn path(self) -> &'static str {
         match self {
@@ -220,6 +262,15 @@ impl Button {
             Button::Grip => "squeeze",
             Button::Thumbstick => "thumbstick",
             Button::Trackpad => "trackpad",
+            Button::X => "x",
+            Button::Y => "y",
+            Button::Menu => "menu",
+            Button::View => "view",
+            Button::DpadUp => "dpad_up",
+            Button::DpadDown => "dpad_down",
+            Button::DpadLeft => "dpad_left",
+            Button::DpadRight => "dpad_right",
+            Button::Bumper => "bumper",
         }
     }
 }
@@ -227,13 +278,25 @@ impl Button {
 /// Input path suffixes under /user/hand/<hand>/input/ and their values.
 type Inputs = Vec<(String, ButtonValue)>;
 
+/// What a grip at `v` sets. Only the Index grip has a force sensor; only the Steam Frame's clicks and senses touch.
+fn grip(t: ControllerType, v: f32, force: f32) -> Inputs {
+    use ButtonValue::{Binary, Scalar};
+    let value = ("squeeze/value".to_owned(), Scalar(v));
+    match t {
+        ControllerType::Index => vec![value, ("squeeze/force".to_owned(), Scalar(force))],
+        ControllerType::SteamFrame => {
+            vec![value, ("squeeze/click".to_owned(), Binary(v >= 0.95)), ("squeeze/touch".to_owned(), Binary(v > 0.0))]
+        }
+    }
+}
+
 /// What pressing (or releasing) `b` sets.
-fn press(b: Button, down: bool) -> Inputs {
+fn press(t: ControllerType, b: Button, down: bool) -> Inputs {
     use ButtonValue::{Binary, Scalar};
     let s = if down { 1.0 } else { 0.0 };
     let e: Vec<(&str, ButtonValue)> = match b {
         Button::Trigger => vec![("value", Scalar(s)), ("click", Binary(down)), ("touch", Binary(down))],
-        Button::Grip => vec![("value", Scalar(s)), ("force", Scalar(0.0))],
+        Button::Grip => return grip(t, s, 0.0),
         Button::Trackpad => vec![("force", Scalar(s)), ("touch", Binary(down))],
         _ => vec![("click", Binary(down)), ("touch", Binary(down))],
     };
@@ -244,16 +307,25 @@ fn in_range(name: &str, v: f32, min: f32) -> Result<f32, String> {
     if (min..=1.0).contains(&v) { Ok(v) } else { Err(format!("{name} must be within {min} and 1")) }
 }
 
-/// The inputs one input action sets, or None for other actions.
-fn inputs(a: &RigAction) -> Result<Option<(Hand, Inputs)>, String> {
+/// The inputs one input action sets on `t` controllers, or None for other actions.
+fn inputs(a: &RigAction, t: ControllerType) -> Result<Option<(Hand, Inputs)>, String> {
     use ButtonValue::{Binary, Scalar};
     let unit = |name, v| in_range(name, v, 0.0);
     let axis = |name, v| in_range(name, v, -1.0);
     let set = |e: &[(&str, ButtonValue)]| e.iter().map(|&(k, v)| (k.to_owned(), v)).collect::<Inputs>();
+    let button = match a {
+        RigAction::PressButton(b) | RigAction::ReleaseButton(b) => Some((b.button, b.hand)),
+        RigAction::TouchButton(b) => Some((b.button, b.hand)),
+        RigAction::SetTrackpad(p) => Some((Button::Trackpad, p.hand)),
+        _ => None,
+    };
+    if let Some((button, hand)) = button {
+        button.check(t, hand)?;
+    }
     Ok(Some(match a {
-        RigAction::PressButton(b) => (b.hand, press(b.button, true)),
-        RigAction::ReleaseButton(b) => (b.hand, press(b.button, false)),
-        RigAction::TouchButton(t) if t.button == Button::Grip => {
+        RigAction::PressButton(b) => (b.hand, press(t, b.button, true)),
+        RigAction::ReleaseButton(b) => (b.hand, press(t, b.button, false)),
+        RigAction::TouchButton(b) if b.button == Button::Grip && t == ControllerType::Index => {
             return Err("the grip has no touch sensor in ALVR's Index profile (common/src/inputs.rs:228-275)".into());
         }
         RigAction::TouchButton(t) => (t.hand, vec![(format!("{}/touch", t.button.path()), Binary(t.touched))]),
@@ -263,7 +335,10 @@ fn inputs(a: &RigAction) -> Result<Option<(Hand, Inputs)>, String> {
         }
         RigAction::SetGrip(g) => {
             let (v, f) = (unit("value", g.value)?, unit("force", g.force.unwrap_or(0.0))?);
-            (g.hand, set(&[("squeeze/value", Scalar(v)), ("squeeze/force", Scalar(f))]))
+            if f > 0.0 && t == ControllerType::SteamFrame {
+                return Err("the Steam Frame grip has no force sensor".into());
+            }
+            (g.hand, grip(t, v, f))
         }
         RigAction::SetThumbstick(t) => {
             let (x, y, click) = (axis("x", t.x)?, axis("y", t.y)?, t.click.unwrap_or(false));
@@ -292,7 +367,7 @@ pub struct ButtonArgs {
 #[schemars(crate = "rmcp::schemars")]
 pub struct TouchArgs {
     pub hand: Hand,
-    /// Any button but "grip": ALVR's Index profile has no squeeze touch.
+    /// Any button but the Index "grip": ALVR's Index profile has no squeeze touch.
     pub button: Button,
     pub touched: bool,
 }
@@ -309,9 +384,9 @@ pub struct TriggerArgs {
 #[schemars(crate = "rmcp::schemars")]
 pub struct GripArgs {
     pub hand: Hand,
-    /// 0 to 1.
+    /// 0 to 1. On Steam Frame controllers click is value >= 0.95, touch is value > 0.
     pub value: f32,
-    /// 0 to 1, default 0.
+    /// 0 to 1, default 0. Index controllers only.
     pub force: Option<f32>,
 }
 
@@ -619,6 +694,9 @@ pub struct Rig {
     controllers: [Body; 2],
     active: [bool; 2],
     hands: [HandState; 2],
+    controller_type: ControllerType,
+    /// The held Steam Frame inputs ALVR has no component for, as eye_gaze::FRAME_INPUTS bits.
+    frame_inputs: u32,
     /// Per hand, every input held by full path id, for a resend to a new stream.
     buttons: [BTreeMap<u64, ButtonValue>; 2],
     /// Inputs set since the last `take_buttons`, in order.
@@ -647,6 +725,8 @@ impl Rig {
             controllers: [Body::at(Vec3::new(-0.2, 1.2, -0.3)), Body::at(Vec3::new(0.2, 1.2, -0.3))],
             active: [true; 2],
             hands: Default::default(),
+            controller_type: ControllerType::default(),
+            frame_inputs: 0,
             buttons: Default::default(),
             pending: vec![],
             playspace: Vec2::ONE,
@@ -689,6 +769,22 @@ impl Rig {
         self.eye_gaze
     }
 
+    pub fn controller_type(&self) -> ControllerType {
+        self.controller_type
+    }
+
+    /// Swaps both controllers, letting go of every held input: the other type may not have it.
+    pub fn set_controller_type(&mut self, t: ControllerType) {
+        (self.controller_type, self.frame_inputs) = (t, 0);
+        self.buttons = Default::default();
+        self.pending.clear();
+    }
+
+    /// The inputs the MCP's own driver feeds, None unless the headset holds Steam Frame controllers.
+    pub fn frame_inputs(&self) -> Option<u32> {
+        (self.controller_type == ControllerType::SteamFrame).then_some(self.frame_inputs)
+    }
+
     /// Where a controller pose given `relative_to` lands in the playspace.
     fn origin(&mut self, relative_to: RelativeTo, now: Instant) -> Pose {
         match relative_to {
@@ -699,7 +795,7 @@ impl Rig {
 
     /// Applies `a` and returns how long until it is done: an animation's duration, else zero.
     pub fn apply(&mut self, a: RigAction, now: Instant) -> Result<Duration, String> {
-        if let Some((hand, inputs)) = inputs(&a)? {
+        if let Some((hand, inputs)) = inputs(&a, self.controller_type)? {
             let i = hand as usize;
             if !self.active[i] {
                 // ALVR drops buttons of a hand without a valid pose (Controller.cpp:145-147)
@@ -709,6 +805,11 @@ impl Rig {
                 return Err(format!("the {} hand is a bare hand: ALVR's gestures drive its buttons; set_hand_mode controller first", hand.name()));
             }
             for (suffix, value) in inputs {
+                if let Some(bit) = eye_gaze::frame_input(hand.name(), &suffix) {
+                    let on = matches!(value, ButtonValue::Binary(true));
+                    self.frame_inputs = if on { self.frame_inputs | bit } else { self.frame_inputs & !bit };
+                    continue;
+                }
                 let id = alvr_common::hash_string(&format!("/user/hand/{}/input/{suffix}", hand.name()));
                 self.buttons[i].insert(id, value);
                 self.pending.push((id, value));
@@ -753,6 +854,7 @@ impl Rig {
                         ButtonValue::Scalar(_) => (id, ButtonValue::Scalar(0.0)),
                     });
                     self.pending.extend(released);
+                    self.frame_inputs &= !eye_gaze::frame_hand(a.hand.name());
                 }
             }
             RigAction::SetHandSkeleton(a) => {
@@ -1075,7 +1177,7 @@ mod tests {
 
     #[test]
     fn button_args_reject_unknown_and_touchless() {
-        assert!(serde_json::from_value::<ButtonArgs>(serde_json::json!({"hand": "right", "button": "x"})).is_err());
+        assert!(serde_json::from_value::<ButtonArgs>(serde_json::json!({"hand": "right", "button": "z"})).is_err());
         let ok: ButtonArgs = serde_json::from_value(serde_json::json!({"hand": "right", "button": "thumbstick"})).unwrap();
         assert_eq!(ok.button, Button::Thumbstick);
         let (mut rig, now) = (Rig::new(), Instant::now());
@@ -1089,6 +1191,66 @@ mod tests {
         assert!(rig.take_buttons().is_empty(), "rejected calls send nothing");
         rig.apply(RigAction::TouchButton(TouchArgs { hand: Hand::Right, button: Button::B, touched: true }), now).unwrap();
         assert_eq!(entries(rig.take_buttons()), want("right", &[("b/touch", ButtonValue::Binary(true))]));
+    }
+
+    fn frame_rig() -> Rig {
+        let mut rig = Rig::new();
+        rig.set_controller_type(ControllerType::SteamFrame);
+        rig
+    }
+
+    /// The held driver-fed inputs by name.
+    fn held(rig: &Rig) -> Vec<String> {
+        let mask = rig.frame_inputs().unwrap();
+        let name = |i: usize| format!("{}/{}", eye_gaze::FRAME_INPUTS[i / 2], ["click", "touch"][i % 2]);
+        (0..32).filter(|i| mask >> i & 1 == 1).map(name).collect()
+    }
+
+    #[test]
+    fn each_controller_type_takes_only_its_own_buttons() {
+        use Button::*;
+        let all = [A, B, System, Trigger, Grip, Thumbstick, Trackpad, X, Y, Menu, View, DpadUp, DpadDown, DpadLeft, DpadRight, Bumper];
+        let index = [A, B, System, Trigger, Grip, Thumbstick, Trackpad];
+        let left = [System, Trigger, Grip, Thumbstick, View, DpadUp, DpadDown, DpadLeft, DpadRight, Bumper];
+        let right = [A, B, System, Trigger, Grip, Thumbstick, X, Y, Menu, Bumper];
+        let takes = |new: fn() -> Rig, hand| all.into_iter().filter(|b| new().apply(press(hand, *b), Instant::now()).is_ok()).collect::<Vec<_>>();
+        assert_eq!((takes(Rig::new, Hand::Left), takes(Rig::new, Hand::Right)), (index.to_vec(), index.to_vec()));
+        assert_eq!((takes(frame_rig, Hand::Left), takes(frame_rig, Hand::Right)), (left.to_vec(), right.to_vec()));
+        let err = Rig::new().apply(press(Hand::Left, View), Instant::now()).unwrap_err();
+        assert!(err.contains("left Valve Index controller has no View"), "{err}");
+    }
+
+    #[test]
+    fn frame_buttons_alvr_lacks_go_to_the_driver() {
+        let (mut rig, now) = (frame_rig(), Instant::now());
+        assert_eq!((Rig::new().frame_inputs(), rig.frame_inputs()), (None, Some(0)));
+        rig.apply(press(Hand::Left, Button::DpadDown), now).unwrap();
+        rig.apply(press(Hand::Right, Button::Menu), now).unwrap();
+        rig.apply(RigAction::TouchButton(TouchArgs { hand: Hand::Right, button: Button::X, touched: true }), now).unwrap();
+        assert_eq!(held(&rig), ["left/dpad_down/click", "left/dpad_down/touch", "right/menu/click", "right/menu/touch", "right/x/touch"]);
+        assert!(rig.take_buttons().is_empty() && rig.all_buttons().is_empty(), "ALVR gets none of them");
+        rig.apply(RigAction::ReleaseButton(ButtonArgs { hand: Hand::Right, button: Button::Menu }), now).unwrap();
+        rig.apply(RigAction::SetHandMode(HandModeArgs { hand: Hand::Left, mode: HandMode::Hand }), now).unwrap();
+        assert_eq!(held(&rig), ["right/x/touch"], "a bare hand lets go of its own hand only");
+        rig.apply(press(Hand::Right, Button::A), now).unwrap();
+        assert_eq!(entries(rig.take_buttons()), want("right", &[("a/click", ButtonValue::Binary(true)), ("a/touch", ButtonValue::Binary(true))]));
+        rig.set_controller_type(ControllerType::Index);
+        assert!(rig.frame_inputs().is_none() && rig.all_buttons().is_empty());
+    }
+
+    #[test]
+    fn frame_grip_clicks_and_touches() {
+        use ButtonValue::{Binary, Scalar};
+        let (mut rig, now) = (frame_rig(), Instant::now());
+        let set = |value, force| RigAction::SetGrip(GripArgs { hand: Hand::Left, value, force });
+        let grip = |v, click, touch| want("left", &[("squeeze/value", Scalar(v)), ("squeeze/click", Binary(click)), ("squeeze/touch", Binary(touch))]);
+        rig.apply(set(0.5, None), now).unwrap();
+        assert_eq!(entries(rig.take_buttons()), grip(0.5, false, true));
+        rig.apply(press(Hand::Left, Button::Grip), now).unwrap();
+        assert_eq!(entries(rig.take_buttons()), grip(1.0, true, true));
+        rig.apply(RigAction::TouchButton(TouchArgs { hand: Hand::Left, button: Button::Grip, touched: true }), now).unwrap();
+        assert_eq!(entries(rig.take_buttons()), want("left", &[("squeeze/touch", Binary(true))]));
+        assert!(rig.apply(set(1.0, Some(0.5)), now).unwrap_err().contains("force"));
     }
 
     #[test]

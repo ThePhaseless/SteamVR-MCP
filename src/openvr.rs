@@ -28,9 +28,10 @@ use sys::*;
 /// Written to `state_dir/openvr/` and loaded with SetActionManifestPath.
 /// Not runtime_dir: vrserver runs in the Steam Linux Runtime container, which shares the home
 /// directory but not /run/user/<uid>/SteamVR-MCP (probe: ActionManifestError_FileNotFound).
-const ASSETS: [(&str, &str); 3] = [
+const ASSETS: [(&str, &str); 4] = [
     ("actions.json", include_str!("../assets/openvr/actions.json")),
     ("bindings_knuckles.json", include_str!("../assets/openvr/bindings_knuckles.json")),
+    ("bindings_frame_controller.json", include_str!("../assets/openvr/bindings_frame_controller.json")),
     (
         "bindings_svl_hand_interaction_augmented.json",
         include_str!("../assets/openvr/bindings_svl_hand_interaction_augmented.json"),
@@ -740,18 +741,18 @@ mod tests {
 
     #[test]
     fn assets_parse() {
-        let [actions, knuckles, hand]: [serde_json::Value; 3] = ASSETS.map(|(_, text)| serde_json::from_str(text).unwrap());
+        let [actions, knuckles, frame, hand]: [serde_json::Value; 4] = ASSETS.map(|(_, text)| serde_json::from_str(text).unwrap());
         for side in ["left", "right"] {
             let name = format!("/actions/main/in/skeleton_{side}");
             let action = actions["actions"].as_array().unwrap().iter().find(|a| a["name"] == name.as_str()).unwrap();
             assert_eq!((&action["type"], &action["skeleton"]), (&"skeleton".into(), &format!("/skeleton/hand/{side}").into()));
-            for bindings in [&knuckles, &hand] {
+            for bindings in [&knuckles, &frame, &hand] {
                 let skeleton = bindings["bindings"]["/actions/main"]["skeleton"].as_array().unwrap();
                 let path = format!("/user/hand/{side}/input/skeleton/{side}");
                 assert!(skeleton.iter().any(|b| b["output"] == name.as_str() && b["path"] == path.as_str()), "{bindings}");
             }
         }
         let types: Vec<_> = actions["default_bindings"].as_array().unwrap().iter().map(|b| b["controller_type"].clone()).collect();
-        assert_eq!(types, ["knuckles", "svl_hand_interaction_augmented"]);
+        assert_eq!(types, ["knuckles", "frame_controller", "svl_hand_interaction_augmented"]);
     }
 }

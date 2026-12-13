@@ -1,4 +1,5 @@
-//! The MCP's own OpenVR driver, `mcp_eyegaze`, and the datagrams that feed it.
+//! The MCP's own OpenVR driver, `mcp_eyegaze`, and the datagrams that feed it: eye gaze, and the Steam Frame
+//! controller buttons ALVR has no component for (its input table is fixed, server_openvr/cpp/alvr_server/Paths.cpp).
 //!
 //! Stock ALVR 21 publishes no `/eyetracking` component, and SteamVR advertises
 //! XR_EXT_eye_gaze_interaction only from device 0 (ALVR's HMD). The driver, built by build.rs from
@@ -23,9 +24,71 @@ pub fn packet(tracked: bool, dir: [f32; 3]) -> [u8; 20] {
     p
 }
 
+const FRAME_MAGIC: u32 = 0x3146_434D; // "MCF1"
+
+/// The Steam Frame inputs the driver adds to ALVR's controllers, in the order of driver/mcp_eyegaze.cpp's kFrameInputs.
+/// Input `i` owns bit `2 * i` (click) and `2 * i + 1` (touch) of a frame packet.
+pub const FRAME_INPUTS: [&str; 10] = [
+    "left/view",
+    "left/dpad_up",
+    "left/dpad_down",
+    "left/dpad_left",
+    "left/dpad_right",
+    "left/bumper",
+    "right/menu",
+    "right/x",
+    "right/y",
+    "right/bumper",
+];
+
+/// The bit of `hand`'s input `suffix` (like "view/click"), None for an input ALVR carries.
+pub fn frame_input(hand: &str, suffix: &str) -> Option<u32> {
+    let (button, part) = suffix.split_once('/')?;
+    let i = FRAME_INPUTS.iter().position(|p| p.split_once('/') == Some((hand, button)))?;
+    Some(1 << (2 * i + usize::from(part == "touch")))
+}
+
+/// Every bit of `hand`.
+pub fn frame_hand(hand: &str) -> u32 {
+    let of_hand = |p: &str| p.split_once('/').is_some_and(|(h, _)| h == hand);
+    (0..FRAME_INPUTS.len()).filter(|&i| of_hand(FRAME_INPUTS[i])).fold(0, |bits, i| bits | 0b11 << (2 * i))
+}
+
+/// The whole state of the driver-fed Steam Frame inputs: magic, then the bits, little-endian.
+pub fn frame_packet(inputs: u32) -> [u8; 8] {
+    let mut p = [0; 8];
+    p[0..4].copy_from_slice(&FRAME_MAGIC.to_le_bytes());
+    p[4..8].copy_from_slice(&inputs.to_le_bytes());
+    p
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_packet_layout() {
+        assert_eq!(frame_packet(0x0102_0304), *b"MCF1\x04\x03\x02\x01");
+        assert_eq!(frame_input("left", "view/click"), Some(1));
+        assert_eq!(frame_input("right", "bumper/touch"), Some(1 << 19));
+        assert_eq!(frame_input("right", "view/click"), None);
+        assert_eq!(frame_input("right", "a/click"), None);
+        assert_eq!((frame_hand("left"), frame_hand("right")), (0xfff, 0xff000));
+    }
+
+    #[test]
+    fn frame_inputs_match_the_driver() {
+        let cpp = include_str!("../driver/mcp_eyegaze.cpp");
+        let table = cpp.split_once("kFrameInputs[] = {").unwrap().1.split_once("};").unwrap().0;
+        let rows: Vec<_> = table.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let row = |p: &str| {
+            let (hand, b) = p.split_once('/').unwrap();
+            let hand = if hand == "left" { "kLeft" } else { "kRight" };
+            format!("{{{hand}, \"/input/{b}/click\", \"/input/{b}/touch\"}},")
+        };
+        assert_eq!(rows, FRAME_INPUTS.map(row));
+        assert!(cpp.contains(&format!("\"{}\"", crate::setup::FRAME_SERIAL)));
+    }
 
     #[test]
     fn packet_layout() {

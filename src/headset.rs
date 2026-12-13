@@ -326,13 +326,13 @@ fn tracking_thread(context: Arc<ClientCoreContext>, rig: Arc<Mutex<Rig>>, stream
     // nonblocking: a full queue in a hung vrserver must never stall tracking
     let gaze_sock = UnixDatagram::unbound().and_then(|s| s.set_nonblocking(true).map(|()| s)).ok();
     while streaming.value() {
-        let (data, buttons, area, gaze) = {
+        let (data, buttons, area, gaze, frame) = {
             let mut rig = rig.lock();
             let mut buttons = rig.take_buttons();
             if resend_at.is_some_and(|t| Instant::now() >= t) {
                 (resend_at, buttons) = (None, rig.all_buttons());
             }
-            (rig.tracking(Instant::now(), origin.elapsed()), buttons, rig.take_playspace(), rig.eye_gaze())
+            (rig.tracking(Instant::now(), origin.elapsed()), buttons, rig.take_playspace(), rig.eye_gaze(), rig.frame_inputs())
         };
         if area.is_some() {
             context.send_playspace(area);
@@ -342,6 +342,9 @@ fn tracking_thread(context: Arc<ClientCoreContext>, rig: Arc<Mutex<Rig>>, stream
         // resends; an unconnected send_to needs no reconnect after a SteamVR restart
         if let Some(s) = &gaze_sock {
             s.send_to(&eye_gaze::packet(gaze.tracked, gaze.direction()), &eye_gaze_socket).ok();
+            if let Some(inputs) = frame {
+                s.send_to(&eye_gaze::frame_packet(inputs), &eye_gaze_socket).ok();
+            }
         }
         if !buttons.is_empty() {
             context.send_buttons(buttons);

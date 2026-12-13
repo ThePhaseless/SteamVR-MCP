@@ -24,7 +24,7 @@ use steamvr_mcp::{
     openvr::TrackedState,
     hand::Gesture,
     rig::{
-        AnimateArgs, AxisArgs, Button, ButtonArgs, EyeGazeArgs, FingerCurlArgs, GripArgs, Hand, HandGestureArgs, HandMode, HandModeArgs,
+        AnimateArgs, AxisArgs, Button, ButtonArgs, ControllerType, EyeGazeArgs, FingerCurlArgs, GripArgs, Hand, HandGestureArgs, HandMode, HandModeArgs,
         PoseArgs, RigAction, SequenceStep, TouchArgs, TrackpadArgs, TriggerArgs,
     },
     setup::{prepare, restore, session_values},
@@ -725,6 +725,89 @@ fn live_index_inputs_reach_openxr() {
             }
         }
     }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Steam Frame controllers: an OpenXR app gets SteamVR's Steam Frame profile for both hands, and every
+/// input it has reaches the app, the ones the MCP's own driver adds included, as do haptics. The aim and
+/// grip poses mirror each other, so the driver corrected the right hand's (see driver/mcp_eyegaze.cpp).
+/// The system button is left out: live_index_inputs_reach_openxr covers its dashboard. Needs a SteamVR that
+/// vr_start started, and restarts it twice. Builds and runs examples/xr_probe.
+#[test]
+#[ignore]
+fn live_steam_frame_inputs_reach_openxr() {
+    let Some(s) = ensure_streaming() else { return };
+    if !steamvr::vrserver_has_eye_gaze() {
+        return skip("SteamVR runs without the MCP's driver (adopted); close SteamVR first");
+    }
+    // later tests in this process expect Index controllers, also after a failed assertion
+    struct Reset(Arc<Stack>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            println!("back to Index: {:?}", self.0.set_controller_type(ControllerType::Index));
+        }
+    }
+    let _reset = Reset(Arc::clone(&s));
+    let report = s.set_controller_type(ControllerType::SteamFrame).unwrap();
+    assert!(report.restarted && report.streaming, "{report:?}");
+
+    let probe = Probe::start();
+    let profile = "/interaction_profiles/valve/frame_controller_valve";
+    let (line, ready) = probe.wait(Duration::from_secs(10), |l| ["left", "right"].iter().all(|h| l[h]["profile"] == profile && l[h]["active"] == true));
+    assert!(ready, "no Steam Frame profile on both hands: {line}");
+    // both hands start unturned at x -0.2 and 0.2; with the left hand's poses on the right, these sums are over 6 mm off
+    for (pose, tolerance) in [("aim", 0.002), ("grip", 0.001)] {
+        let x = |h: &str| line[h][pose][0].as_f64().unwrap_or(f64::NAN);
+        println!("{pose}: left {}, right {}", line["left"][pose], line["right"][pose]);
+        assert!((x("left") + x("right")).abs() < tolerance, "{pose} is not mirrored: {line}");
+    }
+
+    use Button::*;
+    let mut failures = vec![];
+    let hands = [
+        (Hand::Left, "left", vec![(View, "view"), (DpadUp, "dpad_up"), (DpadDown, "dpad_down"), (DpadLeft, "dpad_left"), (DpadRight, "dpad_right")]),
+        (Hand::Right, "right", vec![(A, "a"), (B, "b"), (X, "x"), (Y, "y"), (Menu, "menu")]),
+    ];
+    for (hand, name, own) in hands {
+        let both = [(Bumper, "bumper"), (Thumbstick, "thumbstick"), (Trigger, "trigger"), (Grip, "squeeze")];
+        for (button, key) in own.into_iter().chain(both) {
+            let args = ButtonArgs { hand, button };
+            let touch = |touched| RigAction::TouchButton(TouchArgs { hand, button, touched });
+            let shown = |click: bool, touch: bool| want(&[(&format!("{key}_click"), json!(click)), (&format!("{key}_touch"), json!(touch))]);
+            for (action, want) in [
+                (touch(true), shown(false, true)),
+                (RigAction::PressButton(args.clone()), shown(true, true)),
+                (RigAction::ReleaseButton(args), shown(false, false)),
+            ] {
+                let did = format!("{action:?}");
+                s.apply(action).unwrap();
+                let (line, ok) = probe.wait(Duration::from_secs(1), |l| shows(&l[name], &want));
+                println!("{did}: {}", if ok { "ok" } else { "MISSING" });
+                if !ok {
+                    failures.push(format!("{did}: want {want:?}, probe {}", line[name]));
+                }
+            }
+        }
+        let analog = [
+            (RigAction::SetTrigger(TriggerArgs { hand, value: 0.5 }), want(&[("trigger_value", json!(0.5)), ("trigger_click", json!(false))])),
+            (RigAction::SetGrip(GripArgs { hand, value: 0.6, force: None }), want(&[("squeeze_value", json!(0.6)), ("squeeze_touch", json!(true))])),
+            (RigAction::SetThumbstick(AxisArgs { hand, x: 0.5, y: -0.5, click: None, touch: None }), want(&[("thumbstick", json!([0.5, -0.5]))])),
+        ];
+        for (action, want) in analog {
+            let did = format!("{action:?}");
+            s.apply(action).unwrap();
+            let (line, ok) = probe.wait(Duration::from_secs(1), |l| shows(&l[name], &want));
+            if !ok {
+                failures.push(format!("{did}: want {want:?}, probe {}", line[name]));
+            }
+        }
+        // the probe pulses on A, or on the left D-pad's down, pressed above
+        if !s.haptics(f64::NEG_INFINITY, false).iter().any(|e| e.hand == name) {
+            failures.push(format!("no {name} haptic pulse recorded"));
+        }
+    }
+    let state = s.tracked_state(false).unwrap();
+    println!("{:#?}", state.devices);
     assert!(failures.is_empty(), "{failures:#?}");
 }
 

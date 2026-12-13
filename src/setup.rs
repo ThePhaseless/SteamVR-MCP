@@ -1,6 +1,7 @@
 use crate::{
     config::{Config, Paths},
     eye_gaze,
+    rig::ControllerType,
 };
 use alvr_common::anyhow::{Context, Result, bail};
 use alvr_packets::{ClientConnectionsAction, PathValuePair, parse_path};
@@ -85,8 +86,6 @@ pub struct PrepareReport {
 
 /// Built-in defaults, then `cfg.alvr_settings` in key order. Paths start at the session JSON root.
 pub fn session_values(cfg: &Config) -> Result<Vec<PathValuePair>> {
-    let session = serde_json::to_value(alvr_session::SessionConfig::default())?;
-    let template = &session["session_settings"]["headset"]["controllers"]["content"]["button_mappings"];
     let defaults = [
         ("session_settings.video.preferred_codec.variant", json!("H264")),
         ("session_settings.video.encoder_config.h264_profile.variant", json!("Baseline")),
@@ -101,31 +100,81 @@ pub fn session_values(cfg: &Config) -> Result<Vec<PathValuePair>> {
         ("session_settings.headset.recentering_mode.variant", json!("Stage")),
         ("session_settings.headset.controllers.enabled", json!(true)),
         ("session_settings.headset.controllers.content.tracked", json!(true)),
-        ("session_settings.headset.controllers.content.emulation_mode.variant", json!("ValveIndex")),
         ("session_settings.headset.controllers.content.hand_skeleton.enabled", json!(true)),
         ("session_settings.headset.controllers.content.hand_skeleton.content.steamvr_input_2_0", json!(false)),
         ("session_settings.headset.controllers.content.hand_tracking_interaction.enabled", json!(true)),
         ("session_settings.connection.client_discovery.enabled", json!(false)),
         ("session_settings.connection.allow_remote_dashboard", json!(false)),
-        ("session_settings.headset.controllers.content.button_mappings", index_button_mappings(template)),
     ];
     defaults
         .into_iter()
+        .chain(controller_values(ControllerType::Index))
         .chain(cfg.alvr_settings.iter().map(|(k, v)| (k.as_str(), v.clone())))
         .map(|(key, value)| Ok(PathValuePair { path: parse_path(key)?, value }))
         .collect()
 }
 
-/// ALVR's manual `button_mappings` passing every Index input straight through, so the ones its
-/// automatic mapping has no source for (trackpad, left A/B; server_core/src/input_mapping.rs:243-590)
-/// reach SteamVR too. `template` is the default session's `button_mappings` value.
-pub fn index_button_mappings(template: &Value) -> Value {
-    let index = &alvr_common::CONTROLLER_PROFILE_INFO[&*alvr_common::INDEX_CONTROLLER_PROFILE_ID].button_set;
-    let mut paths: Vec<_> = index.iter().map(|id| alvr_common::BUTTON_INFO[id].path).collect();
+/// The serial number ALVR gives the Steam Frame controllers, plus `_Left` or `_Right`; the MCP's driver finds them by it.
+pub const FRAME_SERIAL: &str = "SteamVR-MCP Frame Controller";
+
+/// The Steam Frame inputs ALVR can carry, per hand. Its "menu" is left out: ALVR registers that as SteamVR's system
+/// button (Paths.cpp:96-100, 227-231). The MCP's driver adds the rest (eye_gaze::FRAME_INPUTS).
+const FRAME_ALVR_INPUTS: [&str; 12] = [
+    "system/click", "system/touch", "squeeze/click", "squeeze/touch", "squeeze/value", "trigger/click", "trigger/touch", "trigger/value",
+    "thumbstick/x", "thumbstick/y", "thumbstick/click", "thumbstick/touch",
+];
+const FRAME_ALVR_RIGHT_INPUTS: [&str; 4] = ["a/click", "a/touch", "b/click", "b/touch"];
+
+/// The ALVR session values that make the headset's controllers `t`.
+///
+/// ALVR has no Steam Frame emulation, so that is its Custom mode with the properties that point at SteamVR's own
+/// frame_controller resources. ALVR sets `extra_openvr_props` on both hands alike, so both start with the left render
+/// model, and the MCP's driver corrects the right one. ControllerType comes last: it tells the driver the rest is set.
+pub fn controller_values(t: ControllerType) -> Vec<(&'static str, Value)> {
+    let (mode, mut paths, props) = match t {
+        ControllerType::Index => {
+            let index = &alvr_common::CONTROLLER_PROFILE_INFO[&*alvr_common::INDEX_CONTROLLER_PROFILE_ID].button_set;
+            ("ValveIndex", index.iter().map(|id| alvr_common::BUTTON_INFO[id].path.to_owned()).collect::<Vec<_>>(), vec![])
+        }
+        ControllerType::SteamFrame => {
+            let both = ["left", "right"].iter().flat_map(|h| FRAME_ALVR_INPUTS.map(|i| format!("/user/hand/{h}/input/{i}")));
+            let right = FRAME_ALVR_RIGHT_INPUTS.map(|i| format!("/user/hand/right/input/{i}"));
+            let props = [
+                ("ManufacturerNameString", "Valve"),
+                ("ModelNumberString", "Steam Frame Controller"),
+                ("RenderModelNameString", "{frame_controller}frame_controller_left"),
+                ("InputProfilePathString", "{frame_controller}/input/frame_controller_profile.json"),
+                ("ControllerTypeString", "frame_controller"),
+            ];
+            ("Custom", both.chain(right).collect(), props.map(|(k, v)| json!({ "key": { "variant": k }, "value": v })).to_vec())
+        }
+    };
     paths.sort();
+    let mut values = vec![
+        ("session_settings.headset.controllers.content.emulation_mode.variant", json!(mode)),
+        ("session_settings.headset.controllers.content.extra_openvr_props.content", json!(props)),
+        ("session_settings.headset.controllers.content.button_mappings", button_mappings(&paths)),
+    ];
+    if t == ControllerType::SteamFrame {
+        values.extend([
+            ("session_settings.headset.controllers.content.emulation_mode.Custom.serial_number", json!(FRAME_SERIAL)),
+            ("session_settings.headset.controllers.content.emulation_mode.Custom.button_set.content", json!(paths)),
+            // a separate hand tracker device would get the Steam Frame properties too
+            ("session_settings.headset.controllers.content.hand_skeleton.content.steamvr_input_2_0", json!(false)),
+        ]);
+    }
+    values
+}
+
+/// ALVR's manual `button_mappings` passing every input of `paths` straight through, so the ones its
+/// automatic mapping has no source for (trackpad, left A/B; server_core/src/input_mapping.rs:243-590)
+/// reach SteamVR too.
+fn button_mappings(paths: &[String]) -> Value {
+    let session = serde_json::to_value(alvr_session::SessionConfig::default()).expect("ALVR's default session serializes");
+    let template = &session["session_settings"]["headset"]["controllers"]["content"]["button_mappings"];
     let value = &template["content"]["value"];
     let pairs = paths
-        .into_iter()
+        .iter()
         .map(|path| {
             let mut target = value["element"].clone();
             target["destination"] = json!(path);
@@ -260,7 +309,7 @@ fn register_driver(driver_dir: &Path, eye_gaze_dir: &Path) -> Result<()> {
 
 /// Writes the embedded eye gaze driver into `dir`, each file only when its bytes differ. write_atomic renames the new
 /// file into place, so a .so a running vrserver has mapped is never truncated.
-fn install_eye_gaze_driver(dir: &Path) -> Result<()> {
+pub fn install_eye_gaze_driver(dir: &Path) -> Result<()> {
     let bin = dir.join("bin/linux64");
     fs::create_dir_all(&bin).with_context(|| bin.display().to_string())?;
     for (path, bytes) in [
@@ -794,6 +843,7 @@ mod tests {
         assert!(matches!(s.video.encoder_config.h264_profile, H264Profile::Baseline));
         let Switch::Enabled(c) = &s.headset.controllers else { panic!("controllers disabled") };
         assert!(matches!(c.emulation_mode, ControllersEmulationMode::ValveIndex));
+        assert!(c.extra_openvr_props.is_empty());
         let Switch::Enabled(h) = &c.hand_skeleton else { panic!("hand_skeleton disabled") };
         assert!(!h.steamvr_input_2_0);
         assert!(matches!(c.hand_tracking_interaction, Switch::Enabled(_)));
@@ -823,6 +873,33 @@ mod tests {
         }
         let keys: Vec<_> = mappings.iter().map(|(k, _)| k.as_str()).collect();
         assert!(keys.contains(&"/user/hand/left/input/a/click") && keys.contains(&"/user/hand/right/input/trackpad/force"));
+    }
+
+    #[test]
+    fn steam_frame_values_apply_with_alvr_code_and_index_undoes_them() {
+        let mut m = applied(&Config::default()).unwrap();
+        let mut switch = |t| {
+            let values = controller_values(t).into_iter().map(|(p, value)| PathValuePair { path: parse_path(p).unwrap(), value });
+            m.set_session_values(values.collect()).unwrap();
+            let Switch::Enabled(c) = m.settings().headset.controllers.clone() else { panic!("controllers disabled") };
+            c
+        };
+        let c = switch(ControllerType::SteamFrame);
+        let ControllersEmulationMode::Custom { serial_number, button_set } = &c.emulation_mode else { panic!("not Custom") };
+        assert_eq!((serial_number.as_str(), button_set.len()), (FRAME_SERIAL, 28));
+        // ALVR registers only the ids its own table knows (server_openvr/src/lib.rs:543-551)
+        for path in button_set {
+            assert!(alvr_common::BUTTON_INFO.contains_key(&alvr_common::hash_string(path)), "{path}");
+            assert!(!path.contains("menu"), "{path} would be SteamVR's system button");
+        }
+        let keys: Vec<_> = c.button_mappings.as_ref().unwrap().iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, button_set.iter().collect::<Vec<_>>());
+        let props: Vec<_> = c.extra_openvr_props.iter().map(|p| (format!("{:?}", p.key), p.value.as_str())).collect();
+        assert_eq!(props.len(), 5);
+        assert_eq!(*props.last().unwrap(), ("ControllerTypeString".into(), "frame_controller"), "last, as the driver waits for it");
+        let c = switch(ControllerType::Index);
+        assert!(matches!(c.emulation_mode, ControllersEmulationMode::ValveIndex) && c.extra_openvr_props.is_empty());
+        assert_eq!(c.button_mappings.unwrap().len(), 38);
     }
 
     #[test]

@@ -3,7 +3,7 @@ use crate::{
     headset::{Eye, Source},
     lease::Owner,
     rig::{
-        AnimateArgs, AnimateControllerArgs, AxisArgs, ButtonArgs, ControllerPoseArgs, ControllerStateArgs, EyeGazeArgs, FingerCurlArgs, GripArgs,
+        AnimateArgs, AnimateControllerArgs, AxisArgs, ButtonArgs, ControllerPoseArgs, ControllerStateArgs, ControllerType, EyeGazeArgs, FingerCurlArgs, GripArgs,
         HandGestureArgs, HandModeArgs, HandSkeletonArgs, MoveArgs, MoveControllerArgs, PoseArgs, RigAction, SequenceStep, TouchArgs, TrackpadArgs,
         TriggerArgs,
     },
@@ -127,6 +127,12 @@ enum Flavour {
 #[schemars(crate = "rmcp::schemars")]
 struct FlavourArgs {
     flavour: Flavour,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct ControllerTypeArgs {
+    controller_type: ControllerType,
 }
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
@@ -294,7 +300,7 @@ impl VrServer {
         self.rig(RigAction::SetFingerCurl(args)).await
     }
 
-    #[tool(description = "Per hand: hold a Valve Index controller (\"controller\") or be a bare tracked hand (\"hand\"), which sends only a skeleton, open unless set. With ALVR's default Index flavour a bare hand drives the Index controller device, and ALVR's gesture mapping turns pinches into buttons. Immediate.")]
+    #[tool(description = "Per hand: hold a controller (\"controller\"; a Valve Index one unless set_controller_type says otherwise) or be a bare tracked hand (\"hand\"), which sends only a skeleton, open unless set. With ALVR's default Index flavour a bare hand drives the Index controller device, and ALVR's gesture mapping turns pinches into buttons. Immediate.")]
     async fn set_hand_mode(&self, Parameters(args): Parameters<HandModeArgs>) -> Result<CallToolResult, String> {
         self.rig(RigAction::SetHandMode(args)).await
     }
@@ -309,7 +315,7 @@ impl VrServer {
         self.rig(RigAction::SetHandGesture(args)).await
     }
 
-    #[tool(description = "Press a Valve Index button and hold it until release_button: a, b, system, thumbstick (click and touch), trigger (value 1, click, touch), grip (squeeze value 1, force 0) or trackpad (force 1, touch). Refuses for an untracked controller or a bare hand.")]
+    #[tool(description = "Press a controller button and hold it until release_button. Index controllers: a, b, system, thumbstick (click and touch), trigger (value 1, click, touch), grip (squeeze value 1, force 0) or trackpad (force 1, touch). Steam Frame controllers (set_controller_type): system, thumbstick, trigger, bumper and grip (value 1, click, touch) on both, view, dpad_up, dpad_down, dpad_left and dpad_right on the left, a, b, x, y and menu on the right. Refuses a button the controller lacks, and for an untracked controller or a bare hand.")]
     async fn press_button(&self, Parameters(args): Parameters<ButtonArgs>) -> Result<CallToolResult, String> {
         self.rig(RigAction::PressButton(args)).await
     }
@@ -319,7 +325,7 @@ impl VrServer {
         self.rig(RigAction::ReleaseButton(args)).await
     }
 
-    #[tool(description = "Touch or untouch a button's capacitive sensor without pressing it: a, b, system, trigger, thumbstick or trackpad. The grip has no touch in ALVR's Index profile.")]
+    #[tool(description = "Touch or untouch a button's capacitive sensor without pressing it: any press_button button, except that the Index grip has no touch in ALVR's profile.")]
     async fn touch_button(&self, Parameters(args): Parameters<TouchArgs>) -> Result<CallToolResult, String> {
         self.rig(RigAction::TouchButton(args)).await
     }
@@ -329,7 +335,7 @@ impl VrServer {
         self.rig(RigAction::SetTrigger(args)).await
     }
 
-    #[tool(description = "Set the grip (squeeze) value and force, each 0 to 1; force defaults to 0.")]
+    #[tool(description = "Set the grip (squeeze) value and force, each 0 to 1; force defaults to 0 and is for Index controllers only. On Steam Frame controllers click follows at >= 0.95 and touch at > 0.")]
     async fn set_grip(&self, Parameters(args): Parameters<GripArgs>) -> Result<CallToolResult, String> {
         self.rig(RigAction::SetGrip(args)).await
     }
@@ -339,7 +345,7 @@ impl VrServer {
         self.rig(RigAction::SetThumbstick(args)).await
     }
 
-    #[tool(description = "Set the trackpad: x and y from -1 to 1 (+x right, +y up), force 0 to 1 (default 0), touch (default true). Holds until changed; send touch false to lift the finger.")]
+    #[tool(description = "Set the Index trackpad: x and y from -1 to 1 (+x right, +y up), force 0 to 1 (default 0), touch (default true). Holds until changed; send touch false to lift the finger.")]
     async fn set_trackpad(&self, Parameters(args): Parameters<TrackpadArgs>) -> Result<CallToolResult, String> {
         self.rig(RigAction::SetTrackpad(args)).await
     }
@@ -398,6 +404,11 @@ impl VrServer {
     async fn set_hand_tracking_flavour(&self, Parameters(args): Parameters<FlavourArgs>) -> Result<CallToolResult, String> {
         let skeletal = matches!(args.flavour, Flavour::SkeletalTracker);
         self.run(move |s| json(s.set_hand_tracking_flavour(skeletal)?)).await.map_err(message)
+    }
+
+    #[tool(description = "Which controllers the headset holds: \"index\" (Valve Index, what every vr_start begins with) or \"steam_frame\" (Steam Frame: OpenXR apps see /interaction_profiles/valve/frame_controller_valve with every input it has, OpenVR apps the controller type frame_controller). SteamVR restarts, so call it before launch_app; it can take minutes and returns restarted, restarts and streaming. Every held input is let go. Lasts until the next vr_start that begins a session. Not together with the skeletal_tracker hand flavour.")]
+    async fn set_controller_type(&self, Parameters(args): Parameters<ControllerTypeArgs>) -> Result<CallToolResult, String> {
+        self.run(move |s| json(s.set_controller_type(args.controller_type)?)).await.map_err(message)
     }
 
     #[tool(description = "ALVR log events (the newest 1000 since MCP start) and the tails of SteamVR's vrserver, vrcompositor and vrmonitor logs, merged in time order: t_s, at (session clock: wall-clock seconds since MCP start, and RFC 3339 UTC; after the system clock is stepped back, newer lines can sort before older ones and fall outside limit), t (local time of day), source, level, text. Filter by source (alvr, vrserver, vrcompositor, vrmonitor or all), text (contains, ignoring case) and min_level (error, warning, info, debug; applies to ALVR events only, SteamVR lines are filtered by text only). Returns the newest limit lines (1 to 1000, default 100).")]
@@ -548,7 +559,7 @@ mod tests {
     fn all_spec_tools_registered() {
         let mut names: Vec<String> = VrServer::tool_router().list_all().into_iter().map(|t| t.name.to_string()).collect();
         names.sort();
-        let mut want: Vec<String> = "vr_status vr_start vr_stop vr_restore set_alvr_settings set_hand_tracking_flavour get_logs \
+        let mut want: Vec<String> = "vr_status vr_start vr_stop vr_restore set_alvr_settings set_hand_tracking_flavour set_controller_type get_logs \
             set_head_pose move_head animate_head set_eye_gaze set_controller_pose move_controller animate_controller set_controller_state \
             press_button release_button touch_button set_trigger set_grip set_thumbstick set_trackpad \
             set_finger_curl set_hand_mode set_hand_skeleton set_hand_gesture \
@@ -558,7 +569,7 @@ mod tests {
             .map(String::from)
             .collect();
         want.sort();
-        assert_eq!((names.len(), names), (43, want));
+        assert_eq!((names.len(), names), (44, want));
     }
 
     #[tokio::test]
@@ -582,7 +593,7 @@ mod tests {
     #[test]
     fn slow_tools_say_so() {
         for tool in VrServer::tool_router().list_all() {
-            let slow = ["vr_start", "vr_stop", "set_alvr_settings", "set_hand_tracking_flavour", "launch_app", "run_sequence", "wait_for_log"];
+            let slow = ["vr_start", "vr_stop", "set_alvr_settings", "set_hand_tracking_flavour", "set_controller_type", "launch_app", "run_sequence", "wait_for_log"];
             let says = tool.description.as_deref().unwrap_or_default().contains("minutes");
             assert_eq!(says, slow.contains(&tool.name.as_ref()), "{}", tool.name);
         }

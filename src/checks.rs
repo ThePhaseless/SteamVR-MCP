@@ -89,7 +89,7 @@ pub fn tool_ready(tool: &str, r: &Readiness) -> Result<(), String> {
         "vr_start" => checks(&CORE),
         "vr_stop" => holds(r.running, "nothing to stop: no SteamVR with ALVR, headset or MCP-started Steam"),
         "vr_restore" => holds(r.restore_file, "no restore.json: nothing to restore"),
-        "set_alvr_settings" | "set_hand_tracking_flavour" => {
+        "set_alvr_settings" | "set_hand_tracking_flavour" | "set_controller_type" => {
             checks(&CORE)?;
             holds(r.alvr_api, "the ALVR server is not running")
         }
