@@ -165,6 +165,14 @@ pub fn controller_values(t: ControllerType) -> Vec<(&'static str, Value)> {
     values
 }
 
+/// Puts the Index controllers back into ALVR's session file; only while no SteamVR runs. An MCP from before
+/// set_controller_type never clears `extra_openvr_props`, so its sessions would keep the Steam Frame's.
+pub fn store_index_controllers(paths: &Paths) -> Result<()> {
+    let values = controller_values(ControllerType::Index).into_iter().map(|(path, value)| Ok(PathValuePair { path: parse_path(path)?, value }));
+    let values = values.collect::<Result<_>>()?;
+    ServerSessionManager::new(Some(paths.session_file().context(NO_STREAMER)?)).set_session_values(values)
+}
+
 /// ALVR's manual `button_mappings` passing every input of `paths` straight through, so the ones its
 /// automatic mapping has no source for (trackpad, left A/B; server_core/src/input_mapping.rs:243-590)
 /// reach SteamVR too.

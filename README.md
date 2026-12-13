@@ -263,7 +263,9 @@ OpenXR apps that bind `XR_VALVE_frame_controller_interaction` then get `/interac
 
 ALVR has no Steam Frame emulation and no component for view, menu, x, y, the D-pad and the bumpers. The MCP uses ALVR's `Custom` controller emulation for the rest and adds those buttons, with the right hand's render model and poses, through its own driver (`mcp_eyegaze`). That driver logs `Steam Frame left controller attached, input err 0, pose err 0`, and the same for `right`, in vrserver's log. `set_hand_tracking_flavour` with `skeletal_tracker` is refused while Steam Frame controllers are on, because ALVR would turn the hand trackers into Steam Frame controllers too.
 
-The headset itself does not become a Steam Frame. SteamVR for Linux offers no foveation extension to OpenXR apps: `XR_FB_foveation` and `XR_META_foveation_eye_tracked` are missing from the fixed list `vrclient.so` reports (checked in SteamVR 2.19.7), and no headset setting changes that.
+`vr_stop` writes the Index controllers back into ALVR's session file. After a crash, the next `vr_start` does that.
+
+The headset itself does not become a Steam Frame, and foveated rendering cannot be tested here. SteamVR 2.19.7's 64-bit Linux `vrclient.so` holds code for `XR_FB_foveation` and `XR_META_foveation_eye_tracked`, but the list of extensions it offers to apps is built in and has no entry for them.
 
 ### Session watcher
 

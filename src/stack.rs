@@ -1720,6 +1720,12 @@ impl Stack {
         if ended.gone {
             // SteamVR has exited, so it no longer rewrites the file
             setup::undo_safe_mode_blocks(&self.paths()).map_err(|e| error!("{e:#}")).ok();
+            if self.rig.lock().controller_type() == ControllerType::SteamFrame {
+                match setup::store_index_controllers(&self.paths()) {
+                    Ok(()) => self.rig.lock().set_controller_type(ControllerType::Index),
+                    Err(e) => error!("{e:#}"),
+                }
+            }
         }
 
         let (dashboard, started_steam, client) = {

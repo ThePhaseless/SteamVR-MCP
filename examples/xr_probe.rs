@@ -458,9 +458,12 @@ pub fn main() {
                 bindings.extend(poses.iter().map(|(p, a)| xr::Binding::new(a, input(&format!("{p}/pose")))));
                 bindings.push(xr::Binding::new(&haptic, path(&format!("/user/hand/{hand}/output/haptic"))));
             }
-            xr_instance
-                .suggest_interaction_profile_bindings(path(&format!("/interaction_profiles/valve/{profile}")), &bindings)
-                .unwrap_or_else(|e| panic!("{profile} bindings: {e}"));
+            let suggested = xr_instance.suggest_interaction_profile_bindings(path(&format!("/interaction_profiles/valve/{profile}")), &bindings);
+            // a runtime that refuses a Steam Frame path must not cost the Index its probe
+            match suggested {
+                Err(e) if frame => eprintln!("{profile} bindings refused: {e}"),
+                r => r.unwrap(),
+            }
         }
         let gaze = eye_ext.then(|| {
             let action = action_set
