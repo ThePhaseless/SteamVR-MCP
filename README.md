@@ -137,7 +137,7 @@ The MCP never edits your desktop launchers or a game's launch options.
 "session_settings.video.preferred_fps" = 90.0
 ```
 
-The built-in defaults the MCP applies first: H.264 Baseline, foveated encoding off, transcoding and emulated view resolution scale 1.0, 72 fps, game audio and microphone streaming off, `Stage` recentering, tracked Index controllers with hand skeletons and gesture input, a manual button mapping that passes every Index input through, client discovery off and the remote dashboard off. They set no keyframe or IDR interval, so ALVR's own encoder defaults apply. `set_alvr_settings` changes last until the next `vr_start`, which applies the defaults and `alvr_settings` again.
+The built-in defaults the MCP applies first: H.264 Baseline, foveated encoding off, transcoding and emulated view resolution scale 1.0, 72 fps, game audio and microphone streaming off, `Stage` recentering, tracked Index controllers with hand skeletons and gesture input, a manual button mapping that passes every Index input through, no extra OpenVR properties on the controllers, client discovery off and the remote dashboard off. They set no keyframe or IDR interval, so ALVR's own encoder defaults apply. `set_alvr_settings` changes last until the next `vr_start`, which applies the defaults and `alvr_settings` again.
 
 `alvr_settings` in config.toml is not filtered the way `set_alvr_settings` is, so it can turn client discovery or the remote dashboard back on and change the connection settings. Leave those alone unless you mean to expose ALVR on the network.
 
@@ -249,7 +249,7 @@ Each tool's full description, with every argument and limit, is in its MCP schem
 
 ### Steam Frame controllers
 
-After `vr_start`, `set_controller_type` with `steam_frame` swaps the two Index controllers for Steam Frame ones and restarts SteamVR. Call it before `launch_app`. It lasts until `set_controller_type` with `index` or the next `vr_start` that begins a session.
+After `vr_start`, `set_controller_type` with `steam_frame` swaps the two Index controllers for Steam Frame ones and restarts SteamVR. Call it before `launch_app`. It lasts until `set_controller_type` with `index` or the next `vr_start` that begins a session. Either call puts bare hands back to the `index` flavour. `index` sets the same controllers as `vr_start`, with the controller settings of your `alvr_settings`.
 
 OpenXR apps that bind `XR_VALVE_frame_controller_interaction` then get `/interaction_profiles/valve/frame_controller_valve`, and OpenVR apps see the controller type `frame_controller`. Apps that know neither get SteamVR's own remapping. The controllers use the input profile, bindings and render models SteamVR ships in `drivers/frame_controller`.
 

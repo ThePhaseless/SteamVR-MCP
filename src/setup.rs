@@ -101,7 +101,6 @@ pub fn session_values(cfg: &Config) -> Result<Vec<PathValuePair>> {
         ("session_settings.headset.controllers.enabled", json!(true)),
         ("session_settings.headset.controllers.content.tracked", json!(true)),
         ("session_settings.headset.controllers.content.hand_skeleton.enabled", json!(true)),
-        ("session_settings.headset.controllers.content.hand_skeleton.content.steamvr_input_2_0", json!(false)),
         ("session_settings.headset.controllers.content.hand_tracking_interaction.enabled", json!(true)),
         ("session_settings.connection.client_discovery.enabled", json!(false)),
         ("session_settings.connection.allow_remote_dashboard", json!(false)),
@@ -125,7 +124,7 @@ const FRAME_ALVR_INPUTS: [&str; 12] = [
 ];
 const FRAME_ALVR_RIGHT_INPUTS: [&str; 4] = ["a/click", "a/touch", "b/click", "b/touch"];
 
-/// The ALVR session values that make the headset's controllers `t`.
+/// The ALVR session values that make the headset's controllers `t`, with bare hands in the Index flavour.
 ///
 /// ALVR has no Steam Frame emulation, so that is its Custom mode with the properties that point at SteamVR's own
 /// frame_controller resources. ALVR sets `extra_openvr_props` on both hands alike, so both start with the left render
@@ -154,13 +153,13 @@ pub fn controller_values(t: ControllerType) -> Vec<(&'static str, Value)> {
         ("session_settings.headset.controllers.content.emulation_mode.variant", json!(mode)),
         ("session_settings.headset.controllers.content.extra_openvr_props.content", json!(props)),
         ("session_settings.headset.controllers.content.button_mappings", button_mappings(&paths)),
+        // a separate hand tracker device would get the Steam Frame properties too
+        ("session_settings.headset.controllers.content.hand_skeleton.content.steamvr_input_2_0", json!(false)),
     ];
     if t == ControllerType::SteamFrame {
         values.extend([
             ("session_settings.headset.controllers.content.emulation_mode.Custom.serial_number", json!(FRAME_SERIAL)),
             ("session_settings.headset.controllers.content.emulation_mode.Custom.button_set.content", json!(paths)),
-            // a separate hand tracker device would get the Steam Frame properties too
-            ("session_settings.headset.controllers.content.hand_skeleton.content.steamvr_input_2_0", json!(false)),
         ]);
     }
     values

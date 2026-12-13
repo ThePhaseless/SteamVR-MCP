@@ -763,6 +763,9 @@ fn live_steam_frame_inputs_reach_openxr() {
     }
 
     use Button::*;
+    s.haptics(f64::NEG_INFINITY, true); // earlier tests' pulses
+    // only the wanted inputs may be on: a press must not reach another button too
+    let on = |h: &Value| h.as_object().map_or(0, |m| m.iter().filter(|(k, v)| *k != "active" && **v == true).count());
     let mut failures = vec![];
     let hands = [
         (Hand::Left, "left", vec![(View, "view"), (DpadUp, "dpad_up"), (DpadDown, "dpad_down"), (DpadLeft, "dpad_left"), (DpadRight, "dpad_right")]),
@@ -781,7 +784,8 @@ fn live_steam_frame_inputs_reach_openxr() {
             ] {
                 let did = format!("{action:?}");
                 s.apply(action).unwrap();
-                let (line, ok) = probe.wait(Duration::from_secs(1), |l| shows(&l[name], &want));
+                let wanted_on = want.iter().filter(|(_, v)| *v == true).count();
+                let (line, ok) = probe.wait(Duration::from_secs(1), |l| shows(&l[name], &want) && on(&l[name]) == wanted_on);
                 println!("{did}: {}", if ok { "ok" } else { "MISSING" });
                 if !ok {
                     failures.push(format!("{did}: want {want:?}, probe {}", line[name]));

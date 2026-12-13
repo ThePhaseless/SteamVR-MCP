@@ -406,7 +406,7 @@ impl VrServer {
         self.run(move |s| json(s.set_hand_tracking_flavour(skeletal)?)).await.map_err(message)
     }
 
-    #[tool(description = "Which controllers the headset holds: \"index\" (Valve Index, what every vr_start begins with) or \"steam_frame\" (Steam Frame: OpenXR apps see /interaction_profiles/valve/frame_controller_valve with every input it has, OpenVR apps the controller type frame_controller). SteamVR restarts, so call it before launch_app; it can take minutes and returns restarted, restarts and streaming. Every held input is let go. Lasts until the next vr_start that begins a session. Not together with the skeletal_tracker hand flavour.")]
+    #[tool(description = "Which controllers the headset holds: \"index\" (Valve Index, what every vr_start begins with) or \"steam_frame\" (Steam Frame: OpenXR apps see /interaction_profiles/valve/frame_controller_valve with every input it has, OpenVR apps the controller type frame_controller). SteamVR restarts, so call it before launch_app; it can take minutes and returns restarted, restarts and streaming. Every held input is let go and bare hands go back to the index flavour. Lasts until the next vr_start that begins a session. Not together with the skeletal_tracker hand flavour.")]
     async fn set_controller_type(&self, Parameters(args): Parameters<ControllerTypeArgs>) -> Result<CallToolResult, String> {
         self.run(move |s| json(s.set_controller_type(args.controller_type)?)).await.map_err(message)
     }

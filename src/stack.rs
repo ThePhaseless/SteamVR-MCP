@@ -2127,17 +2127,24 @@ impl Stack {
         self.set_alvr_settings(vec![SettingValue { path: STEAMVR_INPUT_2_0.into(), value: skeletal_tracker.into() }])
     }
 
-    /// Index or Steam Frame controllers, until the next vr_start session.
+    /// Index or Steam Frame controllers, until the next vr_start session. Index is what vr_start sets up, config.toml's
+    /// controller settings included.
     pub fn set_controller_type(&self, t: ControllerType) -> Result<SettingsReport> {
-        if t == ControllerType::SteamFrame {
-            if self.state.lock().managing && !steamvr::vrserver_has_eye_gaze() {
+        if !self.state.lock().managing {
+            bail!("set_controller_type changes only the session vr_start set up; run vr_start first");
+        }
+        let mut values: Vec<_> = setup::controller_values(t).into_iter().map(|(path, value)| SettingValue { path: path.into(), value }).collect();
+        if t == ControllerType::Index {
+            let own = self.cfg().alvr_settings.clone().into_iter().filter(|(path, _)| path.starts_with("session_settings.headset.controllers"));
+            values.extend(own.map(|(path, value)| SettingValue { path, value }));
+        } else {
+            if !steamvr::vrserver_has_eye_gaze() {
                 bail!("this SteamVR runs without the MCP's driver, which carries the Steam Frame buttons; vr_stop, then vr_start loads it");
             }
             // an adopted SteamVR may have been started by an older MCP, whose driver knows no Steam Frame
             setup::install_eye_gaze_driver(&self.paths().eye_gaze_dir())?;
         }
-        let values = setup::controller_values(t).into_iter().map(|(path, value)| SettingValue { path: path.into(), value });
-        self.apply_settings(values.collect(), || self.rig.lock().set_controller_type(t))
+        self.apply_settings(values, || self.rig.lock().set_controller_type(t))
     }
 
     /// ALVR log events the supervisor kept, merged with the tails of SteamVR's own logs, filtered.
@@ -3184,6 +3191,16 @@ mod tests {
         stack.state.lock().stopping = 1;
         assert_eq!(stack.start().unwrap_err().to_string(), "not ready: vr_stop is running");
         stack.state.lock().stopping = 0;
+    }
+
+    #[test]
+    fn steam_frame_controllers_need_a_session_and_no_hand_trackers() {
+        let stack = test_stack();
+        let err = stack.set_controller_type(ControllerType::SteamFrame).unwrap_err().to_string();
+        assert!(err.contains("run vr_start first"), "{err}");
+        stack.rig.lock().set_controller_type(ControllerType::SteamFrame);
+        let err = stack.set_hand_tracking_flavour(true).unwrap_err().to_string();
+        assert!(err.contains("set_controller_type index first"), "{err}");
     }
 
     #[test]

@@ -94,6 +94,7 @@ class Provider : public IServerTrackedDeviceProvider {
   int fd = -1;
   sockaddr_un addr = {};
   bool attached = false;
+  bool gaze_off = false; // another driver owns /eyetracking
   bool active = false; // the last update sent was an active sample
   VRInputComponentHandle_t h = k_ulInvalidInputComponentHandle;
   double last_packet = 0;
@@ -253,7 +254,7 @@ public:
     } else if (frame_sent && now - last_frame_packet > 1.0) {
       send_frame_inputs(0); // the stream stopped: let go
     }
-    if (got) {
+    if (got && !gaze_off) {
       if (!attached) {
         PropertyContainerHandle_t c = VRProperties()->TrackedDeviceToPropertyContainer(k_unTrackedDeviceIndex_Hmd);
         if (c == k_ulInvalidPropertyContainer) return; // no HMD yet; a later datagram retries
@@ -261,7 +262,7 @@ public:
         EVRInputError ce = VRDriverInput()->CreateEyeTrackingComponent(c, "/eyetracking", &h);
         drv_log("attached, prop err %d, create err %d", pe, ce);
         if (ce != VRInputError_None) {
-          close_socket(); // another driver owns /eyetracking, so stay silent for good
+          gaze_off = true; // stay silent about gaze for good; the Steam Frame buttons still come in here
           return;
         }
         attached = true;
